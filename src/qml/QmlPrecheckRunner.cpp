@@ -185,12 +185,18 @@ void applyRuntimeReports(FleetSessionReport& fleet, const SessionSnapshot& snaps
         if (progress) progress(QString::fromUtf8("性能与轨迹：%1")
             .arg(displayName(snapshot.models[static_cast<size_t>(modelIndex)], modelIndex)));
         PerfProfileReport perf;
+        auto perfCancel = std::make_shared<std::atomic<bool>>(isAborted && isAborted());
         PerfProfilerWorker worker(harnesses[static_cast<size_t>(h)].get(), runs,
                                   snapshot.perfHz, static_cast<uint32_t>(modelIndex + 1),
-                                  snapshot.perfMemCapMB);
+                                  snapshot.perfMemCapMB, perfCancel);
+        QObject::connect(&worker, &PerfProfilerWorker::progressUpdated,
+                         [&isAborted, perfCancel](int, int, double, double) {
+            if (isAborted && isAborted()) perfCancel->store(true);
+        });
         QObject::connect(&worker, &PerfProfilerWorker::finished,
                          [&perf](const PerfProfileReport& value) { perf = value; });
         worker.process();
+        if (isAborted && isAborted()) return;
         if (firstPerf) {
             fleet.perfReport = perf;
             weightedTime = perf.avgTimeMs * perf.completedSteps;
@@ -501,6 +507,14 @@ void buildPayload(const FleetSessionReport& fleet, QmlPrecheckResult& output) {
             value.insert(QStringLiteral("missingExports"), dll.peReport.missingExportCount);
             value.insert(QStringLiteral("loaded"), dll.loadReport.isLoaded);
             value.insert(QStringLiteral("loadError"), qstr(dll.loadReport.errorLog));
+            QString apiStyleLabel = QString::fromUtf8("接口类型未知");
+            if (dll.loadReport.apiStyle == ModelApiStyle::HandleBased)
+                apiStyleLabel = QString::fromUtf8("Handle 型");
+            else if (dll.loadReport.apiStyle == ModelApiStyle::Singleton)
+                apiStyleLabel = QString::fromUtf8("单例型");
+            else if (dll.loadReport.apiStyle == ModelApiStyle::CustomSequence)
+                apiStyleLabel = QString::fromUtf8("自定义序列");
+            value.insert(QStringLiteral("apiStyle"), apiStyleLabel);
             value.insert(QStringLiteral("boundSymbols"), dll.loadReport.boundSymbolCount);
             value.insert(QStringLiteral("missingSymbols"), dll.loadReport.missingSymbolCount);
             QVariantList dependencies;

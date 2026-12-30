@@ -1,6 +1,6 @@
-import QtQuick 2.11
-import QtQuick.Controls 2.4
-import QtQuick.Layouts 1.11
+import QtQuick 2.14
+import QtQuick.Controls 2.14
+import QtQuick.Layouts 1.14
 
 // 统一的等候提示层：一键预检、代码编译、单项测试等所有需要等待的操作共用。
 Popup {
@@ -16,11 +16,12 @@ Popup {
     property double progress: -1
 
     parent: Overlay.overlay
-    x: Math.round((parent.width - width) / 2)
-    y: Math.round((parent.height - height) / 2)
+    z: 1000
+    x: parent ? Math.round((parent.width - width) / 2) : 0
+    y: parent ? Math.round((parent.height - height) / 2) : 0
     width: Math.min(520, parent ? parent.width - 80 : 440)
     height: 280
-    padding: 0
+    padding: 28
     modal: true
     focus: true
     closePolicy: Popup.NoAutoClose
@@ -42,7 +43,6 @@ Popup {
     }
 
     contentItem: ColumnLayout {
-        anchors.margins: 28
         spacing: 12
 
         Item { Layout.fillHeight: true }

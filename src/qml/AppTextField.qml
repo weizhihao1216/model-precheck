@@ -1,5 +1,5 @@
-import QtQuick 2.11
-import QtQuick.Controls 2.4
+import QtQuick 2.14
+import QtQuick.Controls 2.14
 
 // 全应用统一的单行输入框外观：白底描边，聚焦/悬浮时青绿描边，与 AppComboBox / AppSpinBox 保持一致。
 // 仅覆盖 background 与文字配色，保留默认 contentItem（输入、选择、校验器都正常工作）。

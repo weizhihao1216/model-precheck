@@ -12,6 +12,9 @@
 #ifndef IMAGE_FILE_MACHINE_I386
 #define IMAGE_FILE_MACHINE_I386 0x014c
 #endif
+#ifndef IMAGE_FILE_MACHINE_ARM64
+#define IMAGE_FILE_MACHINE_ARM64 0xAA64
+#endif
 
 LibAnalysisReport LibAnalyzer::AnalyzeLib(const std::string& libPath,
                                          const std::vector<std::string>& requiredExports) {
@@ -59,6 +62,7 @@ LibAnalysisReport LibAnalyzer::AnalyzeLib(const std::string& libPath,
     // 2. Machine Architecture & Import/Static Lib Detection via COFF Archive Members
     bool foundX64 = false;
     bool foundX86 = false;
+    bool foundArm64 = false;
     bool isImportLib = false;
 
     // Scan COFF archive members by standard 60-byte member headers
@@ -83,26 +87,34 @@ LibAnalysisReport LibAnalyzer::AnalyzeLib(const std::string& libPath,
         }
 
         const char* nameField = pMemberHdr;
-        bool isLinkerMember = (nameField[0] == '/' && (nameField[1] == ' ' || nameField[1] == '/' || std::isdigit(static_cast<unsigned char>(nameField[1]))));
+        // Only "/" (linker member), "//" (longnames table), and "/SYM64/" are special archive members.
+        // "/<digits>" refers to a regular COFF member whose name lives in the longnames table.
+        bool isLinkerMember = (nameField[0] == '/' && (nameField[1] == ' ' || nameField[1] == '/'))
+            || (std::memcmp(nameField, "/SYM64/", 7) == 0);
 
-        if (!isLinkerMember && memberSize >= 4) {
+        if (!isLinkerMember && memberSize >= 20) {
             inspectedMembers++;
             const uint8_t* pData = reinterpret_cast<const uint8_t*>(content.data() + dataOffset);
-            // Check for Short Import Header (Sig1 == 0x0000, Sig2 == 0xFFFF)
             uint16_t sig1 = *reinterpret_cast<const uint16_t*>(pData);
             uint16_t sig2 = *reinterpret_cast<const uint16_t*>(pData + 2);
-            if (sig1 == 0x0000 && sig2 == 0xFFFF && memberSize >= 20) {
-                isImportLib = true;
+            if (sig1 == 0x0000 && sig2 == 0xFFFF) {
+                uint16_t version = *reinterpret_cast<const uint16_t*>(pData + 4);
                 uint16_t machine = *reinterpret_cast<const uint16_t*>(pData + 6);
+                // Version 0 = Short Import Header; Version >= 1 = ANON_OBJECT_HEADER (/GL or /bigobj static obj)
+                if (version == 0) {
+                    isImportLib = true;
+                }
                 if (machine == IMAGE_FILE_MACHINE_AMD64) foundX64 = true;
                 else if (machine == IMAGE_FILE_MACHINE_I386) foundX86 = true;
-            } else if (memberSize >= 20) {
+                else if (machine == IMAGE_FILE_MACHINE_ARM64) foundArm64 = true;
+            } else {
                 // Standard COFF Object Header: Machine is at offset 0
                 uint16_t machine = *reinterpret_cast<const uint16_t*>(pData);
                 if (machine == IMAGE_FILE_MACHINE_AMD64) foundX64 = true;
                 else if (machine == IMAGE_FILE_MACHINE_I386) foundX86 = true;
+                else if (machine == IMAGE_FILE_MACHINE_ARM64) foundArm64 = true;
             }
-            if (foundX64 || foundX86) {
+            if ((foundX64 || foundX86 || foundArm64) && isImportLib) {
                 break;
             }
         }
@@ -112,15 +124,18 @@ LibAnalysisReport LibAnalyzer::AnalyzeLib(const std::string& libPath,
     }
 
     // Fallback: If archive member loop did not detect machine, scan for short import header signatures
-    if (!foundX64 && !foundX86) {
-        for (size_t i = 8; i + 20 < content.size(); i += 2) {
+    if (!foundX64 && !foundX86 && !foundArm64) {
+        for (size_t i = 8; i + 20 <= content.size(); i += 2) {
             uint16_t s1 = *reinterpret_cast<const uint16_t*>(content.data() + i);
             uint16_t s2 = *reinterpret_cast<const uint16_t*>(content.data() + i + 2);
             if (s1 == 0x0000 && s2 == 0xFFFF) {
-                isImportLib = true;
+                uint16_t ver = *reinterpret_cast<const uint16_t*>(content.data() + i + 4);
                 uint16_t m = *reinterpret_cast<const uint16_t*>(content.data() + i + 6);
-                if (m == IMAGE_FILE_MACHINE_AMD64) { foundX64 = true; break; }
-                else if (m == IMAGE_FILE_MACHINE_I386) { foundX86 = true; break; }
+                if (ver == 0) {
+                    if (m == IMAGE_FILE_MACHINE_AMD64) { isImportLib = true; foundX64 = true; break; }
+                    else if (m == IMAGE_FILE_MACHINE_I386) { isImportLib = true; foundX86 = true; break; }
+                    else if (m == IMAGE_FILE_MACHINE_ARM64) { isImportLib = true; foundArm64 = true; break; }
+                }
             }
         }
     }
@@ -135,11 +150,16 @@ LibAnalysisReport LibAnalyzer::AnalyzeLib(const std::string& libPath,
         report.is64Bit = false;
         report.isArchMatch = false;
         report.logMessages.push_back("FAIL: 目标 CPU 架构为 x86 (32位，与 64 位仿真引擎不一致!)");
-    } else {
-        report.architecture = "x64"; // Default fallback if unspecified
+    } else if (foundArm64) {
+        report.architecture = "ARM64";
         report.is64Bit = true;
-        report.isArchMatch = true;
-        report.logMessages.push_back("INFO: 未提取到明确 Machine 标志，推断为通用 x64 归档");
+        report.isArchMatch = false;
+        report.logMessages.push_back("FAIL: 目标 CPU 架构为 ARM64 (与 x64 仿真引擎不一致!)");
+    } else {
+        report.architecture = "Unknown";
+        report.is64Bit = false;
+        report.isArchMatch = false;
+        report.logMessages.push_back("FAIL: 未提取到有效 COFF Machine 架构标识");
     }
 
     if (isImportLib) {
@@ -152,9 +172,13 @@ LibAnalysisReport LibAnalyzer::AnalyzeLib(const std::string& libPath,
 
     // 3. Symbol Search (Informational)
     for (const auto& funcName : requiredExports) {
-        if (!funcName.empty() && content.find(funcName) != std::string::npos) {
+        if (funcName.empty()) continue;
+        if (content.find(funcName) != std::string::npos) {
             report.foundSymbols.push_back(funcName);
             report.logMessages.push_back("INFO: LIB 库包含符号: " + funcName);
+        } else {
+            report.missingSymbols.push_back(funcName);
+            report.logMessages.push_back("WARN: LIB 库未找到符号: " + funcName);
         }
     }
 

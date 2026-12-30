@@ -68,7 +68,7 @@
 ## 不需要再装的情况
 
 - 目标机已装过较新的 Visual C++ Redistributable x64 → 可跳过 `vc_redist.x64.exe`  
-- 目标机已装 Visual Studio 2017/2022 且含 C++ 桌面开发 → 可跳过 Build Tools  
+- 目标机已装 Visual Studio 2022 且含 C++ 桌面开发 → 可跳过 Build Tools  
 - 只做静态检查 / 加载现成 Harness DLL、从不点「编译」→ 通常只需 VC++ 运行库  
 
 ---

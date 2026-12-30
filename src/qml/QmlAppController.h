@@ -300,6 +300,7 @@ private:
     QString m_cachedReportPath;
     QVariantList m_reportHistory;
     bool m_precheckRunning = false;
+    bool m_precheckCancelling = false;
     QString m_precheckProgress;
     QStringList m_logLines;
     QString m_precheckError;
@@ -326,10 +327,13 @@ private:
     QThread* m_specialtyThread = nullptr;
     QThread* m_precheckThread = nullptr;
     std::shared_ptr<std::atomic<bool>> m_precheckCancelFlag;
+    std::shared_ptr<std::atomic<bool>> m_specialtyCancelFlag;
     std::unique_ptr<UserCodeHarness> m_specialtyHarness;
     std::vector<std::unique_ptr<UserCodeHarness>> m_specialtyFleetHarnesses;
     SessionSnapshot m_restoreSnapshot;
     bool m_restorePending = false;
+    mutable QStringList m_cachedHeaderSymbolsPaths;
+    mutable QStringList m_cachedHeaderSymbols;
 };
 
 #endif // QML_APP_CONTROLLER_H

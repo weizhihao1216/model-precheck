@@ -1,5 +1,6 @@
 #include "QmlAppController.h"
 #include "QmlPrecheckRunner.h"
+#include "../utils/QtEncoding.h"
 
 #include <algorithm>
 #include <memory>
@@ -161,15 +162,20 @@ QmlAppController::~QmlAppController() {
     if (m_precheckCancelFlag) {
         m_precheckCancelFlag->store(true);
     }
+    if (m_specialtyCancelFlag) {
+        m_specialtyCancelFlag->store(true);
+    }
     if (m_precheckThread && m_precheckThread->isRunning()) {
         m_precheckThread->quit();
-        if (!m_precheckThread->wait(1500)) {
-            // 超时避免退出时阻塞界面
+        if (!m_precheckThread->wait(3000)) {
+            // Detach hung thread so ~QObject does not abort; process exits via TerminateProcess if DLL was loaded.
+            m_precheckThread->setParent(nullptr);
         }
     }
     if (m_specialtyThread && m_specialtyThread->isRunning()) {
         m_specialtyThread->quit();
-        if (!m_specialtyThread->wait(1500)) {
+        if (!m_specialtyThread->wait(3000)) {
+            m_specialtyThread->setParent(nullptr);
         }
     }
 }
@@ -349,10 +355,13 @@ QVariantList QmlAppController::selectedRandomVars() const {
 }
 
 QStringList QmlAppController::selectedHeaderSymbols() const {
-    QStringList result;
     const auto* model = selectedSnapshotModel();
-    if (!model) return result;
+    if (!model) return QStringList();
+    if (model->headerPaths == m_cachedHeaderSymbolsPaths && !m_cachedHeaderSymbols.isEmpty()) {
+        return m_cachedHeaderSymbols;
+    }
 
+    QStringList result;
     static const QRegularExpression pattern(QStringLiteral(
         "\\b(?:struct|class|enum|union)\\s+([A-Za-z_][A-Za-z0-9_]*)"
         "|\\btypedef\\b[^;{}]*?\\b([A-Za-z_][A-Za-z0-9_]*)\\s*;"
@@ -366,7 +375,8 @@ QStringList QmlAppController::selectedHeaderSymbols() const {
     for (const QString& path : model->headerPaths) {
         QFile file(path);
         if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) continue;
-        const QString content = QString::fromUtf8(file.readAll());
+        const QByteArray raw = file.readAll();
+        const QString content = qDecodeLog(std::string(raw.constData(), static_cast<size_t>(raw.size())));
         auto matches = pattern.globalMatch(content);
         while (matches.hasNext()) {
             const QRegularExpressionMatch match = matches.next();
@@ -379,6 +389,8 @@ QStringList QmlAppController::selectedHeaderSymbols() const {
         }
     }
     result.sort(Qt::CaseInsensitive);
+    m_cachedHeaderSymbolsPaths = model->headerPaths;
+    m_cachedHeaderSymbols = result;
     return result;
 }
 
@@ -582,9 +594,11 @@ void QmlAppController::runSelectedPerformanceTest() {
 
     QThread* thread = new QThread(this);
     m_specialtyThread = thread;
+    m_specialtyCancelFlag = std::make_shared<std::atomic<bool>>(false);
     PerfProfilerWorker* worker = new PerfProfilerWorker(
         m_specialtyHarness.get(), perfSteps(), perfHz(),
-        static_cast<uint32_t>(m_selectedModelIndex + 1), perfMemCapMB());
+        static_cast<uint32_t>(m_selectedModelIndex + 1), perfMemCapMB(),
+        m_specialtyCancelFlag);
     worker->moveToThread(thread);
     connect(thread, &QThread::started, worker, &PerfProfilerWorker::process);
     connect(worker, &PerfProfilerWorker::logMessage, this, [this](const QString& text) {
@@ -634,10 +648,11 @@ void QmlAppController::runSelectedPerformanceTest() {
         emit specialtyChanged();
         finishSpecialtyThread(thread);
     });
-    connect(worker, &PerfProfilerWorker::finished, worker, &QObject::deleteLater);
+    connect(thread, &QThread::finished, worker, &QObject::deleteLater);
     connect(thread, &QThread::finished, this, [this, thread]() {
         if (m_specialtyThread == thread) {
             m_specialtyThread = nullptr;
+            m_specialtyCancelFlag.reset();
             m_specialtyHarness.reset();
             m_specialtyFleetHarnesses.clear();
             m_specialtyBusy = false;
@@ -921,6 +936,8 @@ void QmlAppController::runSelectedMultiThreadTest() {
             row.insert(QStringLiteral("returnCode"), item.userReturnCode);
             row.insert(QStringLiteral("exception"), item.exceptionOccurred);
             row.insert(QStringLiteral("userFail"), item.userReportedFail);
+            row.insert(QStringLiteral("dataRace"), item.dataRaceDetected);
+            row.insert(QStringLiteral("deviation"), item.deviation);
             row.insert(QStringLiteral("randomSummary"), QString::fromStdString(item.randomSummary));
             row.insert(QStringLiteral("error"), QString::fromStdString(item.errorLog));
             workers.append(row);
@@ -930,7 +947,9 @@ void QmlAppController::runSelectedMultiThreadTest() {
         result.insert(QStringLiteral("verdict"), QString::fromStdString(report.verdict));
         result.insert(QStringLiteral("summary"), QString::fromStdString(report.summary));
         result.insert(QStringLiteral("workerCount"), report.workerCount);
+        result.insert(QStringLiteral("modelTypeCount"), 1);
         result.insert(QStringLiteral("successCount"), report.successCount);
+        result.insert(QStringLiteral("dataRaceCount"), report.dataRaceCount);
         result.insert(QStringLiteral("exceptionCount"), report.exceptionCount);
         result.insert(QStringLiteral("userFailCount"), report.userFailCount);
         result.insert(QStringLiteral("workers"), workers);
@@ -941,7 +960,7 @@ void QmlAppController::runSelectedMultiThreadTest() {
         emit specialtyChanged();
         finishSpecialtyThread(thread);
     });
-    connect(worker, &ConcurrencyTestWorker::finished, worker, &QObject::deleteLater);
+    connect(thread, &QThread::finished, worker, &QObject::deleteLater);
     connect(thread, &QThread::finished, this, [this, thread]() {
         if (m_specialtyThread == thread) {
             m_specialtyThread = nullptr;
@@ -1024,6 +1043,8 @@ void QmlAppController::runMultiModelParallelTest(const QVariantList& modelIndexe
             row.insert(QStringLiteral("returnCode"), item.userReturnCode);
             row.insert(QStringLiteral("exception"), item.exceptionOccurred);
             row.insert(QStringLiteral("userFail"), item.userReportedFail);
+            row.insert(QStringLiteral("dataRace"), item.dataRaceDetected);
+            row.insert(QStringLiteral("deviation"), item.deviation);
             row.insert(QStringLiteral("randomSummary"), QString::fromStdString(item.randomSummary));
             row.insert(QStringLiteral("error"), QString::fromStdString(item.errorLog));
             workers.append(row);
@@ -1035,6 +1056,7 @@ void QmlAppController::runMultiModelParallelTest(const QVariantList& modelIndexe
         result.insert(QStringLiteral("workerCount"), report.workerCount);
         result.insert(QStringLiteral("modelTypeCount"), report.modelTypeCount);
         result.insert(QStringLiteral("successCount"), report.successCount);
+        result.insert(QStringLiteral("dataRaceCount"), report.dataRaceCount);
         result.insert(QStringLiteral("exceptionCount"), report.exceptionCount);
         result.insert(QStringLiteral("userFailCount"), report.userFailCount);
         result.insert(QStringLiteral("workers"), workers);
@@ -1045,7 +1067,7 @@ void QmlAppController::runMultiModelParallelTest(const QVariantList& modelIndexe
         emit specialtyChanged();
         finishSpecialtyThread(thread);
     });
-    connect(worker, &ConcurrencyTestWorker::finished, worker, &QObject::deleteLater);
+    connect(thread, &QThread::finished, worker, &QObject::deleteLater);
     connect(thread, &QThread::finished, this, [this, thread]() {
         if (m_specialtyThread == thread) {
             m_specialtyThread = nullptr;
@@ -2042,7 +2064,11 @@ void QmlAppController::exportReportAt(int index) {
     const QString sourcePath = m_reportHistory.at(index).toMap()
         .value(QStringLiteral("path")).toString();
     QFile source(sourcePath);
-    if (!source.open(QIODevice::ReadOnly)) return;
+    if (!source.open(QIODevice::ReadOnly)) {
+        m_precheckError = QString::fromUtf8("无法读取历史报告文件：%1").arg(sourcePath);
+        emit precheckStateChanged();
+        return;
+    }
 
     QString defaultName = QFileInfo(sourcePath).fileName();
     QString selectedFilter;
@@ -2055,17 +2081,29 @@ void QmlAppController::exportReportAt(int index) {
 
     const QByteArray htmlBytes = source.readAll();
     QString finalPath = targetPath;
-    if (selectedFilter.contains(QStringLiteral("*.pdf")) && !finalPath.endsWith(QStringLiteral(".pdf"), Qt::CaseInsensitive)) {
+    if (selectedFilter.contains(QStringLiteral("*.pdf"))
+        && !finalPath.endsWith(QStringLiteral(".pdf"), Qt::CaseInsensitive)) {
         finalPath += QStringLiteral(".pdf");
+    } else if (selectedFilter.contains(QStringLiteral("*.html"))
+               && !finalPath.endsWith(QStringLiteral(".html"), Qt::CaseInsensitive)
+               && !finalPath.endsWith(QStringLiteral(".htm"), Qt::CaseInsensitive)) {
+        finalPath += QStringLiteral(".html");
     }
 
     if (finalPath.endsWith(QStringLiteral(".pdf"), Qt::CaseInsensitive)) {
-        ReportGenerator::ExportHtmlToPdf(htmlBytes.toStdString(), finalPath.toUtf8().toStdString());
+        if (!ReportGenerator::ExportHtmlToPdf(htmlBytes.toStdString(), finalPath.toUtf8().toStdString())) {
+            m_precheckError = QString::fromUtf8("导出 PDF 报告失败，请确认目标文件未被占用且目录可写。");
+            emit precheckStateChanged();
+        }
     } else {
         QSaveFile target(finalPath);
-        if (!target.open(QIODevice::WriteOnly)) return;
-        target.write(htmlBytes);
-        target.commit();
+        if (!target.open(QIODevice::WriteOnly)
+            || target.write(htmlBytes) != htmlBytes.size()
+            || !target.commit()) {
+            target.cancelWriting();
+            m_precheckError = QString::fromUtf8("导出 HTML 报告失败：%1").arg(target.errorString());
+            emit precheckStateChanged();
+        }
     }
 }
 
@@ -2096,7 +2134,7 @@ void QmlAppController::exportLogs() {
 }
 
 void QmlAppController::runPrecheck() {
-    if (m_precheckRunning) return;
+    if (m_precheckRunning || m_precheckThread) return;
     if (m_snapshot.models.empty()) {
         m_precheckError = QString::fromUtf8("请先添加至少一个型号。");
         m_precheckProgress = QString::fromUtf8("无法开始预检");
@@ -2105,6 +2143,7 @@ void QmlAppController::runPrecheck() {
     }
 
     m_precheckRunning = true;
+    m_precheckCancelling = false;
     m_precheckProgress = QString::fromUtf8("正在准备一键预检…");
     setBusyProgress(0.02);
     m_precheckError.clear();
@@ -2128,41 +2167,62 @@ void QmlAppController::runPrecheck() {
     auto cancelFlag = m_precheckCancelFlag;
     const SessionSnapshot snapshot = m_snapshot;
     QThread* thread = QThread::create([this, snapshot, cancelFlag]() {
-        const QmlPrecheckResult result = QmlPrecheckRunner::Run(
-            snapshot, [this, cancelFlag](const QString& text) {
-                if (cancelFlag && cancelFlag->load()) return;
-                QMetaObject::invokeMethod(this, [this, text]() {
-                    m_precheckProgress = text;
-                    // 预检阶段无法预知总步数，按回调次数在 30%~95% 之间单调推进。
-                    if (m_busyProgress >= 0.0 && m_busyProgress < 0.95)
-                        setBusyProgress(qMin(0.95, m_busyProgress + 0.06));
-                    appendLog(text);
-                    emit logsChanged();
-                    emit precheckStateChanged();
-                }, Qt::QueuedConnection);
-            },
-            [cancelFlag]() {
-                return cancelFlag && cancelFlag->load();
-            });
+        QmlPrecheckResult result;
+        bool unexpectedError = false;
+        try {
+            result = QmlPrecheckRunner::Run(
+                snapshot, [this, cancelFlag](const QString& text) {
+                    if (cancelFlag && cancelFlag->load()) return;
+                    QMetaObject::invokeMethod(this, [this, text]() {
+                        if (m_precheckCancelling) return;
+                        m_precheckProgress = text;
+                        // 预检阶段无法预知总步数，按回调次数在 30%~95% 之间单调推进。
+                        if (m_busyProgress >= 0.0 && m_busyProgress < 0.95)
+                            setBusyProgress(qMin(0.95, m_busyProgress + 0.06));
+                        appendLog(text);
+                        emit logsChanged();
+                        emit precheckStateChanged();
+                    }, Qt::QueuedConnection);
+                },
+                [cancelFlag]() {
+                    return cancelFlag && cancelFlag->load();
+                });
+        } catch (const std::exception& ex) {
+            unexpectedError = true;
+            result.error = QString::fromUtf8("预检过程发生异常：%1").arg(QString::fromUtf8(ex.what()));
+        } catch (...) {
+            unexpectedError = true;
+            result.error = QString::fromUtf8("预检过程发生未知异常");
+        }
 
-        if (cancelFlag && cancelFlag->load()) return;
-
-        QMetaObject::invokeMethod(this, [this, result]() {
-            m_resultModels = result.models;
-            m_resultConcurrency = result.concurrency;
-            m_resultHeaderConflicts = result.headerConflicts;
-            m_resultMultiObject = result.multiObject;
-            m_resultItems = EnrichResultItems(result.items);
-            m_resultPassCount = result.passCount;
-            m_resultWarnCount = result.warnCount;
-            m_resultFailCount = result.failCount;
-            m_resultPendingCount = result.pendingCount;
-            m_resultTimestamp = result.timestamp;
-            m_resultOverallPass = result.overallPass;
-            m_cachedReportPath = QDir::toNativeSeparators(result.reportPath);
-            m_receivedResultCurrentRun = !result.items.isEmpty();
+        const bool wasCancelled = cancelFlag && cancelFlag->load();
+        QMetaObject::invokeMethod(this, [this, result, wasCancelled, unexpectedError]() {
             m_precheckRunning = false;
+            m_precheckCancelling = false;
             setBusyProgress(-1.0);
+            if (wasCancelled) {
+                m_precheckProgress = QString::fromUtf8("预检已取消");
+                emit precheckStateChanged();
+                emit precheckFinished();
+                return;
+            }
+            if (!unexpectedError) {
+                m_resultModels = result.models;
+                m_resultConcurrency = result.concurrency;
+                m_resultHeaderConflicts = result.headerConflicts;
+                m_resultMultiObject = result.multiObject;
+                m_resultItems = EnrichResultItems(result.items);
+                m_resultPassCount = result.passCount;
+                m_resultWarnCount = result.warnCount;
+                m_resultFailCount = result.failCount;
+                m_resultPendingCount = result.pendingCount;
+                m_resultTimestamp = result.timestamp;
+                m_resultOverallPass = result.overallPass;
+                m_cachedReportPath = QDir::toNativeSeparators(result.reportPath);
+                m_receivedResultCurrentRun = !result.items.isEmpty();
+            } else {
+                m_receivedResultCurrentRun = false;
+            }
             if (m_receivedResultCurrentRun) {
                 m_precheckProgress = QString::fromUtf8("预检完成");
                 m_precheckError = result.error;
@@ -2182,19 +2242,22 @@ void QmlAppController::runPrecheck() {
     });
     m_precheckThread = thread;
     connect(thread, &QThread::finished, this, [this, thread]() {
-        if (m_precheckThread == thread) m_precheckThread = nullptr;
+        if (m_precheckThread == thread) {
+            m_precheckThread = nullptr;
+            m_precheckCancelFlag.reset();
+        }
         thread->deleteLater();
     });
     thread->start();
 }
 
 void QmlAppController::cancelPrecheck() {
+    if (!m_precheckRunning) return;
     if (m_precheckCancelFlag) {
         m_precheckCancelFlag->store(true);
     }
-    m_precheckRunning = false;
-    setBusyProgress(-1.0);
-    m_precheckProgress = QString::fromUtf8("预检已取消");
+    m_precheckCancelling = true;
+    m_precheckProgress = QString::fromUtf8("正在取消预检…");
     emit precheckStateChanged();
 }
 
@@ -2222,20 +2285,36 @@ void QmlAppController::exportReport() {
     if (target.isEmpty()) return;
 
     QFile source(m_cachedReportPath);
-    if (!source.open(QIODevice::ReadOnly)) return;
+    if (!source.open(QIODevice::ReadOnly)) {
+        m_precheckError = QString::fromUtf8("无法读取当前报告文件：%1").arg(m_cachedReportPath);
+        emit precheckStateChanged();
+        return;
+    }
     const QByteArray htmlBytes = source.readAll();
 
     QString finalPath = target;
-    if (selectedFilter.contains(QStringLiteral("*.pdf")) && !finalPath.endsWith(QStringLiteral(".pdf"), Qt::CaseInsensitive)) {
+    if (selectedFilter.contains(QStringLiteral("*.pdf"))
+        && !finalPath.endsWith(QStringLiteral(".pdf"), Qt::CaseInsensitive)) {
         finalPath += QStringLiteral(".pdf");
+    } else if (selectedFilter.contains(QStringLiteral("*.html"))
+               && !finalPath.endsWith(QStringLiteral(".html"), Qt::CaseInsensitive)
+               && !finalPath.endsWith(QStringLiteral(".htm"), Qt::CaseInsensitive)) {
+        finalPath += QStringLiteral(".html");
     }
 
     if (finalPath.endsWith(QStringLiteral(".pdf"), Qt::CaseInsensitive)) {
-        ReportGenerator::ExportHtmlToPdf(htmlBytes.toStdString(), finalPath.toUtf8().toStdString());
+        if (!ReportGenerator::ExportHtmlToPdf(htmlBytes.toStdString(), finalPath.toUtf8().toStdString())) {
+            m_precheckError = QString::fromUtf8("导出 PDF 报告失败，请确认目标文件未被占用且目录可写。");
+            emit precheckStateChanged();
+        }
     } else {
         QSaveFile destination(finalPath);
-        if (!destination.open(QIODevice::WriteOnly)) return;
-        destination.write(htmlBytes);
-        destination.commit();
+        if (!destination.open(QIODevice::WriteOnly)
+            || destination.write(htmlBytes) != htmlBytes.size()
+            || !destination.commit()) {
+            destination.cancelWriting();
+            m_precheckError = QString::fromUtf8("导出 HTML 报告失败：%1").arg(destination.errorString());
+            emit precheckStateChanged();
+        }
     }
 }

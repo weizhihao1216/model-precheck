@@ -1,6 +1,8 @@
 #include "../src/core/MultiObjectHarness.h"
+#include "../src/core/PackageScanner.h"
 #include "../src/core/SingleThreadMultiObjectTester.h"
 #include "../src/core/ConcurrencyTester.h"
+#include "../src/utils/QtEncoding.h"
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
@@ -57,22 +59,20 @@ UserHarnessConfig makeDemoConfig(const std::string& headerPath,
                                  const std::string& baseName) {
     UserHarnessConfig config;
     config.headerPaths = { headerPath };
-    const QDir includeDir(QFileInfo(QString::fromStdString(headerPath)).absolutePath());
+    const QDir includeDir(QFileInfo(qUtf8(headerPath)).absolutePath());
     config.includeDirs.push_back(
-        QDir::toNativeSeparators(includeDir.absolutePath()).toStdString());
+        qToUtf8(QDir::toNativeSeparators(includeDir.absolutePath())));
     // 模型包结构：根/include、根/lib、根/models
     const QDir packageDir(includeDir.absoluteFilePath(QStringLiteral("..")));
+    const ModelPackageFiles scanned = PackageScanner::ScanPackageDirectory(
+        qToUtf8(packageDir.absolutePath()));
     const QDir libDir(packageDir.absoluteFilePath(QStringLiteral("lib")));
     const QDir modelsDir(packageDir.absoluteFilePath(QStringLiteral("models")));
     if (modelsDir.exists())
-        config.libPaths.push_back(QDir::toNativeSeparators(modelsDir.absolutePath()).toStdString());
+        config.libPaths.push_back(qToUtf8(QDir::toNativeSeparators(modelsDir.absolutePath())));
     if (libDir.exists()) {
-        config.libPaths.push_back(QDir::toNativeSeparators(libDir.absolutePath()).toStdString());
-        for (const QString& name : libDir.entryList({ QStringLiteral("*.lib") }, QDir::Files)) {
-            if (name.endsWith(QStringLiteral("d.lib"))) continue;  // 跳过 Debug 版
-            config.linkLibs.push_back(
-                QDir::toNativeSeparators(libDir.absoluteFilePath(name)).toStdString());
-        }
+        config.libPaths.push_back(qToUtf8(QDir::toNativeSeparators(libDir.absolutePath())));
+        config.linkLibs = scanned.releaseLibFiles;
     }
     config.workDir = workDir;
     config.outputBaseName = baseName;
@@ -163,13 +163,15 @@ int runConcurrencyHarness(const std::string& headerPath, const std::string& work
 int main(int argc, char* argv[]) {
     QCoreApplication application(argc, argv);
     if (argc < 4) {
-        std::cerr << "usage: smoke <userpool|single> <model_header> <workdir>\n";
+        std::cerr << "usage: smoke <userpool|single|concurrency> <model_header> <workdir>\n";
         return 2;
     }
     const std::string mode = argv[1];
-    if (mode == "userpool") return runUserPoolHarness(argv[2], argv[3]);
-    if (mode == "single") return runSingleObjectHarness(argv[2], argv[3]);
-    if (mode == "concurrency") return runConcurrencyHarness(argv[2], argv[3]);
+    const std::string headerPath = qToUtf8(QString::fromLocal8Bit(argv[2]));
+    const std::string workDir = qToUtf8(QString::fromLocal8Bit(argv[3]));
+    if (mode == "userpool") return runUserPoolHarness(headerPath, workDir);
+    if (mode == "single") return runSingleObjectHarness(headerPath, workDir);
+    if (mode == "concurrency") return runConcurrencyHarness(headerPath, workDir);
     std::cerr << "unknown mode: " << mode << "\n";
     return 2;
 }

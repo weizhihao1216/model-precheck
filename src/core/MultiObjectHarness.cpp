@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <cctype>
 #include <cstring>
 #include <numeric>
@@ -27,7 +28,99 @@ QString qPath(const std::string& value) {
 }
 
 QString quoteArg(const QString& value) {
-    return QStringLiteral("\"%1\"").arg(value);
+    QString cleaned = value;
+    while (cleaned.size() > 1 && (cleaned.endsWith('\\') || cleaned.endsWith('/'))) {
+        if (cleaned.size() == 3 && cleaned[1] == ':') {
+            cleaned.append('.'); // "C:\" -> "C:\." so closing quote is not escaped
+            break;
+        }
+        cleaned.chop(1);
+    }
+    return QStringLiteral("\"%1\"").arg(cleaned);
+}
+
+struct ScopedDllDirectory {
+    explicit ScopedDllDirectory(const std::wstring& dir) {
+        if (!dir.empty()) SetDllDirectoryW(dir.c_str());
+    }
+    ~ScopedDllDirectory() { SetDllDirectoryW(nullptr); }
+};
+
+int safeMoPoolPrepare(int (*fn)(const double*, int, const int*, int, int, double),
+                      const double* d, int nd, const int* iv, int ni,
+                      int objectCount, double dt, unsigned long* outSeh) {
+    __try {
+        if (outSeh) *outSeh = 0;
+        return fn(d, nd, iv, ni, objectCount, dt);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        DWORD c = GetExceptionCode();
+        if (c == EXCEPTION_STACK_OVERFLOW) _resetstkoflw();
+        if (outSeh) *outSeh = c;
+        return -32000;
+    }
+}
+
+void* safeMoPoolCreate(void* (*fn)(int), int objectId, unsigned long* outSeh) {
+    __try {
+        if (outSeh) *outSeh = 0;
+        return fn(objectId);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        DWORD c = GetExceptionCode();
+        if (c == EXCEPTION_STACK_OVERFLOW) _resetstkoflw();
+        if (outSeh) *outSeh = c;
+        return nullptr;
+    }
+}
+
+void* safeMoPoolCreateEx(void* (*fn)(int, unsigned long*), int objectId, unsigned long* outSeh) {
+    __try {
+        if (outSeh) *outSeh = 0;
+        return fn(objectId, outSeh);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        DWORD c = GetExceptionCode();
+        if (c == EXCEPTION_STACK_OVERFLOW) _resetstkoflw();
+        if (outSeh) *outSeh = c;
+        return nullptr;
+    }
+}
+
+int safeMoPoolInit(int (*fn)(void*, int, unsigned long*), void* object, int objectId,
+                   unsigned long* outSeh) {
+    __try {
+        if (outSeh) *outSeh = 0;
+        return fn(object, objectId, outSeh);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        DWORD c = GetExceptionCode();
+        if (c == EXCEPTION_STACK_OVERFLOW) _resetstkoflw();
+        if (outSeh) *outSeh = c;
+        return -32000;
+    }
+}
+
+int safeMoPoolStep(int (*fn)(void*, int, int, double*, double*, unsigned long*),
+                   void* object, int objectId, int stepIndex,
+                   double* outLat, double* outLon, unsigned long* outSeh) {
+    __try {
+        if (outSeh) *outSeh = 0;
+        return fn(object, objectId, stepIndex, outLat, outLon, outSeh);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        DWORD c = GetExceptionCode();
+        if (c == EXCEPTION_STACK_OVERFLOW) _resetstkoflw();
+        if (outSeh) *outSeh = c;
+        return -32000;
+    }
+}
+
+void safeMoPoolDestroy(void (*fn)(void*, int, unsigned long*), void* object, int objectId,
+                       unsigned long* outSeh) {
+    __try {
+        if (outSeh) *outSeh = 0;
+        fn(object, objectId, outSeh);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        DWORD c = GetExceptionCode();
+        if (c == EXCEPTION_STACK_OVERFLOW) _resetstkoflw();
+        if (outSeh) *outSeh = c;
+    }
 }
 
 std::wstring toWide(const std::string& value) {
@@ -141,14 +234,26 @@ double safeGetMetric(GetMetricRaw fn) {
     }
 }
 
+static bool isMappingIdentChar(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+}
+
 std::string mappingBaseType(std::string type) {
     const char* qualifiers[] = {
-        "const", "volatile", "struct", "class", "__restrict", "__restrict__"
+        "__restrict__", "__restrict", "const", "volatile", "struct", "class"
     };
     for (const char* qualifier : qualifiers) {
-        size_t position = std::string::npos;
-        while ((position = type.find(qualifier)) != std::string::npos)
-            type.erase(position, std::strlen(qualifier));
+        const size_t qlen = std::strlen(qualifier);
+        size_t position = 0;
+        while ((position = type.find(qualifier, position)) != std::string::npos) {
+            const bool okBefore = (position == 0 || !isMappingIdentChar(type[position - 1]));
+            const bool okAfter = (position + qlen >= type.size() || !isMappingIdentChar(type[position + qlen]));
+            if (okBefore && okAfter) {
+                type.erase(position, qlen);
+            } else {
+                position += qlen;
+            }
+        }
     }
     type.erase(std::remove(type.begin(), type.end(), '*'), type.end());
     type.erase(std::remove(type.begin(), type.end(), '&'), type.end());
@@ -503,8 +608,8 @@ CompileResult MultiObjectHarness::CompileUserPool(const UserHarnessConfig& confi
 std::string MultiObjectHarness::GenerateSource(const MultiObjectHarnessConfig& config) const {
     std::ostringstream source;
     source << "#ifndef NOMINMAX\n#define NOMINMAX\n#endif\n"
-           << "#include <windows.h>\n#include <algorithm>\n#include <chrono>\n"
-           << "#include <cmath>\n#include <numeric>\n#include <random>\n"
+           << "#include <windows.h>\n#include <malloc.h>\n#include <algorithm>\n#include <chrono>\n"
+           << "#include <cmath>\n#include <limits>\n#include <numeric>\n#include <random>\n"
            << "#include <string>\n#include <type_traits>\n#include <vector>\n";
     for (const auto& header : config.headerPaths) {
         source << "#include \"" << header << "\"\n";
@@ -570,7 +675,7 @@ extern "C" __declspec(dllexport) int RunInterleavedMultiObjectTest(
     const double* dvals, int nd, const int* ivals, int ni,
     int objectCount, int stepCount, double dt, double tolerance,
     int schedule, unsigned int randomSeed) {
-    if (objectCount < 1 || stepCount < 1 || dt <= 0.0) return -1;
+    if (objectCount < 1 || stepCount < 1 || !std::isfinite(dt) || dt <= 0.0) return -1;
     (void)randomSeed;
 )CPP";
     source << UserCodeHarness::BuildPerObjectRandomPreamble(m_enabledVars);
@@ -578,97 +683,124 @@ extern "C" __declspec(dllexport) int RunInterleavedMultiObjectTest(
     g_results.assign(static_cast<size_t>(objectCount), ObjectResult{});
     g_maxFrameMs = 0.0;
 
+    auto setObjSeh = [](ObjectResult& r, unsigned long code) {
+        if (code != 0) {
+            r.exception = 1;
+            if (r.exceptionCode == 0) r.exceptionCode = code;
+        }
+    };
+
     for (int objectId = 0; objectId < objectCount; ++objectId) {
+        ObjectResult& res = g_results[objectId];
+        res.baseline.reserve(static_cast<size_t>(stepCount));
         ModelObjectAdapter* object = new ModelObjectAdapter();
         unsigned long exceptionCode = 0;
         int rc = SafeInitialize(object, objectId,
                                 &objectRandoms[static_cast<size_t>(objectId)], dt, &exceptionCode);
-        if (rc != 0) {
-            g_results[objectId].baselineRc = rc;
-            g_results[objectId].exceptionCode = exceptionCode;
-            g_results[objectId].exception = exceptionCode != 0;
-            g_results[objectId].detail = "基线初始化失败";
+        if (rc != 0 || exceptionCode != 0) {
+            res.baselineRc = rc != 0 ? rc : -32000;
+            setObjSeh(res, exceptionCode);
+            if (res.detail.empty()) res.detail = "基线初始化失败";
         } else {
             for (int step = 0; step < stepCount; ++step) {
                 double lat = 0.0, lon = 0.0;
                 rc = SafeStep(object, step, dt, &lat, &lon, &exceptionCode);
                 if (rc != 0 || exceptionCode != 0) {
-                    g_results[objectId].baselineRc = rc;
-                    g_results[objectId].exceptionCode = exceptionCode;
-                    g_results[objectId].exception = exceptionCode != 0;
-                    g_results[objectId].faultStep = step;
-                    g_results[objectId].detail = "基线步进失败";
+                    res.baselineRc = rc != 0 ? rc : -32000;
+                    setObjSeh(res, exceptionCode);
+                    if (res.faultStep < 0) res.faultStep = step;
+                    if (res.detail.empty()) res.detail = "基线步进失败";
                     break;
                 }
-                g_results[objectId].baseline.push_back({lat, lon});
+                res.baseline.push_back({lat, lon});
             }
         }
-        SafeDestroy(object, &exceptionCode);
+        unsigned long destroyCode = 0;
+        SafeDestroy(object, &destroyCode);
+        if (destroyCode != 0) {
+            setObjSeh(res, destroyCode);
+            if (res.detail.empty()) res.detail = "基线销毁对象时发生异常";
+        }
         delete object;
     }
 
     std::vector<ModelObjectAdapter*> objects(static_cast<size_t>(objectCount), nullptr);
+    std::vector<bool> interleavedFailed(static_cast<size_t>(objectCount), false);
     for (int objectId = 0; objectId < objectCount; ++objectId) {
+        ObjectResult& res = g_results[objectId];
+        res.interleaved.reserve(static_cast<size_t>(stepCount));
         objects[objectId] = new ModelObjectAdapter();
         unsigned long exceptionCode = 0;
         int rc = SafeInitialize(objects[objectId], objectId,
                                 &objectRandoms[static_cast<size_t>(objectId)], dt, &exceptionCode);
         if (rc != 0 || exceptionCode != 0) {
-            g_results[objectId].interleavedRc = rc;
-            g_results[objectId].exceptionCode = exceptionCode;
-            g_results[objectId].exception = exceptionCode != 0;
-            g_results[objectId].detail = "交错初始化失败";
+            interleavedFailed[static_cast<size_t>(objectId)] = true;
+            res.interleavedRc = rc != 0 ? rc : -32000;
+            setObjSeh(res, exceptionCode);
+            if (res.detail.empty()) res.detail = "交错初始化失败";
         }
     }
 
     std::vector<int> order(static_cast<size_t>(objectCount));
     std::iota(order.begin(), order.end(), 0);
+    if (schedule == 1) std::reverse(order.begin(), order.end());
     std::mt19937 random(randomSeed);
     for (int step = 0; step < stepCount; ++step) {
-        if (schedule == 1) std::reverse(order.begin(), order.end());
-        else if (schedule == 2) std::shuffle(order.begin(), order.end(), random);
-        const auto frameStart = std::chrono::high_resolution_clock::now();
+        if (schedule == 2) std::shuffle(order.begin(), order.end(), random);
+        const auto frameStart = std::chrono::steady_clock::now();
         for (int objectId : order) {
             ObjectResult& result = g_results[objectId];
-            if (result.interleavedRc != 0 || result.exception) continue;
+            if (interleavedFailed[static_cast<size_t>(objectId)]) continue;
             double lat = 0.0, lon = 0.0;
             unsigned long exceptionCode = 0;
             const int rc = SafeStep(objects[objectId], step, dt, &lat, &lon, &exceptionCode);
             if (rc != 0 || exceptionCode != 0) {
-                result.interleavedRc = rc;
-                result.exceptionCode = exceptionCode;
-                result.exception = exceptionCode != 0;
-                result.faultStep = step;
-                result.detail = "交错步进失败";
+                interleavedFailed[static_cast<size_t>(objectId)] = true;
+                result.interleavedRc = rc != 0 ? rc : -32000;
+                setObjSeh(result, exceptionCode);
+                if (result.faultStep < 0) result.faultStep = step;
+                if (result.detail.empty()) result.detail = "交错步进失败";
                 continue;
             }
             result.interleaved.push_back({lat, lon});
         }
-        const auto frameEnd = std::chrono::high_resolution_clock::now();
+        const auto frameEnd = std::chrono::steady_clock::now();
         const double frameMs = std::chrono::duration<double, std::milli>(frameEnd - frameStart).count();
         if (frameMs > g_maxFrameMs) g_maxFrameMs = frameMs;
-        if (schedule == 1) std::reverse(order.begin(), order.end());
     }
 
     for (int objectId = 0; objectId < objectCount; ++objectId) {
         unsigned long exceptionCode = 0;
         SafeDestroy(objects[objectId], &exceptionCode);
         if (exceptionCode != 0) {
-            g_results[objectId].exception = 1;
-            g_results[objectId].exceptionCode = exceptionCode;
-            g_results[objectId].detail = "销毁对象时发生异常";
+            setObjSeh(g_results[objectId], exceptionCode);
+            if (g_results[objectId].detail.empty())
+                g_results[objectId].detail = "销毁对象时发生异常";
         }
         delete objects[objectId];
         const size_t count = (std::min)(g_results[objectId].baseline.size(),
                                         g_results[objectId].interleaved.size());
+        bool nonFinite = false;
         for (size_t i = 0; i < count; ++i) {
-            const double dLat = g_results[objectId].baseline[i].lat
-                              - g_results[objectId].interleaved[i].lat;
-            const double dLon = g_results[objectId].baseline[i].lon
-                              - g_results[objectId].interleaved[i].lon;
+            const double bLat = g_results[objectId].baseline[i].lat;
+            const double bLon = g_results[objectId].baseline[i].lon;
+            const double iLat = g_results[objectId].interleaved[i].lat;
+            const double iLon = g_results[objectId].interleaved[i].lon;
+            const double dLat = bLat - iLat;
+            const double dLon = bLon - iLon;
             const double deviation = std::sqrt(dLat * dLat + dLon * dLon);
+            if (!std::isfinite(bLat) || !std::isfinite(bLon)
+                || !std::isfinite(iLat) || !std::isfinite(iLon)
+                || !std::isfinite(deviation)) {
+                nonFinite = true;
+                g_results[objectId].maxDeviation = std::numeric_limits<double>::infinity();
+                break;
+            }
             if (deviation > g_results[objectId].maxDeviation)
                 g_results[objectId].maxDeviation = deviation;
+        }
+        if (nonFinite && g_results[objectId].detail.empty()) {
+            g_results[objectId].detail = "检测到非有限轨迹输出 (NaN/Inf)";
         }
         if (g_results[objectId].detail.empty()) {
             if (g_results[objectId].baseline.size() != g_results[objectId].interleaved.size())
@@ -688,15 +820,15 @@ extern "C" __declspec(dllexport) int GetMultiObjectResult(
     const char** detail, int* baselineCount, int* interleavedCount) {
     if (index < 0 || index >= static_cast<int>(g_results.size())) return 0;
     const ObjectResult& result = g_results[static_cast<size_t>(index)];
-    *baselineRc = result.baselineRc;
-    *interleavedRc = result.interleavedRc;
-    *exception = result.exception;
-    *exceptionCode = result.exceptionCode;
-    *faultStep = result.faultStep;
-    *maxDeviation = result.maxDeviation;
-    *detail = result.detail.c_str();
-    *baselineCount = static_cast<int>(result.baseline.size());
-    *interleavedCount = static_cast<int>(result.interleaved.size());
+    if (baselineRc) *baselineRc = result.baselineRc;
+    if (interleavedRc) *interleavedRc = result.interleavedRc;
+    if (exception) *exception = result.exception;
+    if (exceptionCode) *exceptionCode = result.exceptionCode;
+    if (faultStep) *faultStep = result.faultStep;
+    if (maxDeviation) *maxDeviation = result.maxDeviation;
+    if (detail) *detail = result.detail.c_str();
+    if (baselineCount) *baselineCount = static_cast<int>(result.baseline.size());
+    if (interleavedCount) *interleavedCount = static_cast<int>(result.interleaved.size());
     return 1;
 }
 extern "C" __declspec(dllexport) int GetMultiObjectTrackPoint(
@@ -748,10 +880,10 @@ bool MultiObjectHarness::InvokeCl(const MultiObjectHarnessConfig& config,
         log += "ERROR: 无法写入多对象编译脚本\n";
         return false;
     }
-    batchFile.write("@echo off\r\ncall \"");
+    batchFile.write("@echo off\r\nchcp 65001 >nul\r\ncall \"");
     batchFile.write(QByteArray::fromStdString(vcvars));
     batchFile.write("\" >nul\r\nif errorlevel 1 exit /b %errorlevel%\r\n");
-    batchFile.write(command.toLocal8Bit());
+    batchFile.write(command.toUtf8());
     batchFile.write("\r\n");
     batchFile.close();
 
@@ -759,16 +891,29 @@ bool MultiObjectHarness::InvokeCl(const MultiObjectHarnessConfig& config,
     process.setWorkingDirectory(qPath(config.workDir));
     process.start(QStringLiteral("cmd.exe"),
                   { QStringLiteral("/D"), QStringLiteral("/C"), batchPath });
-    if (!process.waitForStarted(10000) || !process.waitForFinished(120000)) {
+    if (!process.waitForStarted(10000)) {
+        log += "ERROR: 多对象 Harness 编译无法启动\n";
+        return false;
+    }
+    if (!process.waitForFinished(120000)) {
+        const qint64 pid = process.processId();
+        if (pid > 0) {
+            QProcess::execute(QStringLiteral("taskkill"),
+                              { QStringLiteral("/T"), QStringLiteral("/F"),
+                                QStringLiteral("/PID"), QString::number(pid) });
+        }
         process.kill();
-        log += "ERROR: 多对象 Harness 编译超时或无法启动\n";
+        process.waitForFinished(3000);
+        log += "ERROR: 多对象 Harness 编译超时\n";
         return false;
     }
     // 编译器输出可能是系统 ANSI（中文系统为 GBK），也可能是 UTF-8；
     // 直接按 fromLocal8Bit 解会在 UTF-8 输出时出错，统一走 qDecodeLog 判别。
     log += qToUtf8(qDecodeLog(process.readAllStandardOutput().toStdString()));
     log += qToUtf8(qDecodeLog(process.readAllStandardError().toStdString()));
-    return process.exitCode() == 0 && QFileInfo::exists(qPath(outputDll));
+    return process.exitStatus() == QProcess::NormalExit
+        && process.exitCode() == 0
+        && QFileInfo::exists(qPath(outputDll));
 }
 
 CompileResult MultiObjectHarness::Compile(const MultiObjectHarnessConfig& config) {
@@ -847,14 +992,13 @@ bool MultiObjectHarness::LoadModelDll(
 
     const std::string directory = qToUtf8(
         QDir::toNativeSeparators(QFileInfo(absolutePath).absolutePath()));
-    SetDllDirectoryW(toWide(directory).c_str());
+    ScopedDllDirectory guard(toWide(directory));
     const std::string utf8Path = qToUtf8(QDir::toNativeSeparators(absolutePath));
     // 加载私有副本且从不卸载：既保证每次都是全新的模块状态，又不会执行被测模块的 DETACH。
     std::string loadError;
     m_hModule = LoadPrivateModuleCopy(utf8Path, std::string(), nullptr, &loadError);
     if (!m_hModule) {
         error = "无法加载第三方模型 DLL：" + loadError;
-        SetDllDirectoryW(nullptr);
         return false;
     }
     m_pfnCreate = reinterpret_cast<FnModelCreate>(
@@ -878,6 +1022,9 @@ bool MultiObjectHarness::LoadModelDll(
 
 bool MultiObjectHarness::LoadCompiledDll(const std::string& path, std::string& error) {
     Unload();
+    struct DllDirReset {
+        ~DllDirReset() { SetDllDirectoryW(nullptr); }
+    } resetGuard;
     SetDllDirectoryPreferringModels(m_searchDirs);
     // 加载私有副本且从不卸载：既保证每次都是全新的模块状态，又不会执行被测模块的 DETACH。
     std::string loadError;
@@ -902,6 +1049,8 @@ bool MultiObjectHarness::LoadCompiledDll(const std::string& path, std::string& e
     }
     m_pfnMoPoolPrepare = reinterpret_cast<FnMoPoolPrepare>(
         GetProcAddress(m_hModule, "MoPool_Prepare"));
+    m_pfnMoPoolCreateEx = reinterpret_cast<FnMoPoolCreateEx>(
+        GetProcAddress(m_hModule, "MoPool_CreateEx"));
     m_pfnMoPoolCreate = reinterpret_cast<FnMoPoolCreate>(
         GetProcAddress(m_hModule, "MoPool_Create"));
     m_pfnMoPoolInit = reinterpret_cast<FnMoPoolInit>(
@@ -924,6 +1073,7 @@ void MultiObjectHarness::Unload() {
     m_pfnGetMaxFrameMs = nullptr;
     m_pfnMoPoolPrepare = nullptr;
     m_pfnMoPoolCreate = nullptr;
+    m_pfnMoPoolCreateEx = nullptr;
     m_pfnMoPoolInit = nullptr;
     m_pfnMoPoolStep = nullptr;
     m_pfnMoPoolDestroy = nullptr;
@@ -933,7 +1083,10 @@ void MultiObjectHarness::Unload() {
     m_pfnDestroyEx = nullptr;
     m_directModelMode = false;
     m_dllPath.clear();
-    SetDllDirectoryW(nullptr);
+    m_sessionValues = RandomValueBlob();
+    m_sessionObjectCount = 0;
+    m_sessionDt = 0.02;
+    m_searchDirs.clear();
 }
 
 void MultiObjectHarness::SetEnabledRandomVars(const std::vector<RandomVarDef>& vars) {
@@ -954,14 +1107,17 @@ RandomValueBlob MultiObjectHarness::Sample(uint32_t seed, int objectCount) const
             summary << "obj" << objectId << ":{";
         for (const auto& variable : m_enabledVars) {
             if (variable.type == RandomVarType::Int) {
-                int low = static_cast<int>(std::floor(variable.minValue));
-                int high = static_cast<int>(std::floor(variable.maxValue));
-                if (high < low) std::swap(low, high);
-                const int value = std::uniform_int_distribution<int>(low, high)(random);
+                double loD = std::isfinite(variable.minValue) ? std::floor(variable.minValue) : 0.0;
+                double hiD = std::isfinite(variable.maxValue) ? std::floor(variable.maxValue) : 0.0;
+                if (hiD < loD) std::swap(loD, hiD);
+                loD = (std::max)(static_cast<double>(INT_MIN), (std::min)(loD, static_cast<double>(INT_MAX)));
+                hiD = (std::max)(static_cast<double>(INT_MIN), (std::min)(hiD, static_cast<double>(INT_MAX)));
+                const int value = std::uniform_int_distribution<int>(static_cast<int>(loD), static_cast<int>(hiD))(random);
                 blob.ints.push_back(value);
                 summary << variable.name << "=" << value << " ";
             } else {
-                double low = variable.minValue, high = variable.maxValue;
+                double low = std::isfinite(variable.minValue) ? variable.minValue : 0.0;
+                double high = std::isfinite(variable.maxValue) ? variable.maxValue : 1.0;
                 if (high < low) std::swap(low, high);
                 const double value = std::uniform_real_distribution<double>(low, high)(random);
                 blob.doubles.push_back(value);
@@ -1032,10 +1188,12 @@ bool MultiObjectHarness::RunDirectModel(
                             const char* phase) {
         if (baseline) result.baselineReturnCode = returnCode;
         else result.interleavedReturnCode = returnCode;
-        result.exceptionOccurred = exceptionCode != 0;
-        result.exceptionCode = exceptionCode;
-        result.faultStep = step;
-        result.detail = phase;
+        if (exceptionCode != 0) {
+            result.exceptionOccurred = true;
+            if (result.exceptionCode == 0) result.exceptionCode = exceptionCode;
+        }
+        if (result.faultStep < 0 && step >= 0) result.faultStep = step;
+        if (result.detail.empty() && phase) result.detail = phase;
     };
 
     const ProcessMemoryStats before = MemoryUtils::GetCurrentProcessMemory();
@@ -1142,14 +1300,27 @@ bool MultiObjectHarness::RunDirectModel(
     for (auto& result : report.objectResults) {
         const size_t count = (std::min)(result.baselineTrajectory.size(),
                                         result.interleavedTrajectory.size());
+        bool nonFinite = false;
         for (size_t i = 0; i < count; ++i) {
-            const double dLat = result.baselineTrajectory[i].lat
-                              - result.interleavedTrajectory[i].lat;
-            const double dLon = result.baselineTrajectory[i].lon
-                              - result.interleavedTrajectory[i].lon;
+            const double bLat = result.baselineTrajectory[i].lat;
+            const double bLon = result.baselineTrajectory[i].lon;
+            const double iLat = result.interleavedTrajectory[i].lat;
+            const double iLon = result.interleavedTrajectory[i].lon;
+            const double dLat = bLat - iLat;
+            const double dLon = bLon - iLon;
+            const double deviation = std::sqrt(dLat * dLat + dLon * dLon);
+            if (!std::isfinite(bLat) || !std::isfinite(bLon)
+                || !std::isfinite(iLat) || !std::isfinite(iLon)
+                || !std::isfinite(deviation)) {
+                nonFinite = true;
+                result.maxPositionDeviation = std::numeric_limits<double>::infinity();
+                break;
+            }
             result.maxPositionDeviation = (std::max)(
-                result.maxPositionDeviation,
-                std::sqrt(dLat * dLat + dLon * dLon));
+                result.maxPositionDeviation, deviation);
+        }
+        if (nonFinite && result.detail.empty()) {
+            result.detail = "检测到非有限轨迹输出 (NaN/Inf)";
         }
         if (result.detail.empty()) {
             if (result.baselineTrajectory.size() != result.interleavedTrajectory.size())
@@ -1288,7 +1459,7 @@ bool MultiObjectHarness::PrepareObjectSession(const RandomValueBlob& values,
             : "当前多对象 Harness 不支持对象级调度，请重新编译多对象 Harness（需 MoPool_* 导出）";
         return false;
     }
-    if (objectCount < 1 || dt <= 0.0) {
+    if (objectCount < 1 || !std::isfinite(dt) || dt <= 0.0) {
         error = "对象数与 dt 必须大于 0";
         return false;
     }
@@ -1299,14 +1470,18 @@ bool MultiObjectHarness::PrepareObjectSession(const RandomValueBlob& values,
         error.clear();
         return true;
     }
-    const int rc = m_pfnMoPoolPrepare(
+    unsigned long seh = 0;
+    const int rc = safeMoPoolPrepare(
+        m_pfnMoPoolPrepare,
         values.doubles.empty() ? nullptr : values.doubles.data(),
         static_cast<int>(values.doubles.size()),
         values.ints.empty() ? nullptr : values.ints.data(),
         static_cast<int>(values.ints.size()),
-        objectCount, dt);
-    if (rc != 0) {
-        error = "MoPool_Prepare 失败，返回码=" + std::to_string(rc);
+        objectCount, dt, &seh);
+    if (rc != 0 || seh != 0) {
+        error = seh != 0
+            ? ("MoPool_Prepare 发生 SEH 异常: " + SehCodeToString(seh))
+            : ("MoPool_Prepare 失败，返回码=" + std::to_string(rc));
         return false;
     }
     error.clear();
@@ -1325,7 +1500,12 @@ void* MultiObjectHarness::CreateLiveObject(int objectId, unsigned long* exceptio
         }
         return handle;
     }
-    return m_pfnMoPoolCreate(objectId);
+    unsigned long seh = 0;
+    void* obj = m_pfnMoPoolCreateEx
+        ? safeMoPoolCreateEx(m_pfnMoPoolCreateEx, objectId, &seh)
+        : safeMoPoolCreate(m_pfnMoPoolCreate, objectId, &seh);
+    if (exceptionCode) *exceptionCode = seh;
+    return obj;
 }
 
 int MultiObjectHarness::InitLiveObject(void* object, int objectId,
@@ -1344,7 +1524,7 @@ int MultiObjectHarness::InitLiveObject(void* object, int objectId,
         return returnCode;
     }
     unsigned long seh = 0;
-    const int rc = m_pfnMoPoolInit(object, objectId, &seh);
+    const int rc = safeMoPoolInit(m_pfnMoPoolInit, object, objectId, &seh);
     if (exceptionCode) *exceptionCode = seh;
     return rc;
 }
@@ -1368,7 +1548,7 @@ int MultiObjectHarness::StepLiveObject(void* object, int objectId, int stepIndex
         return returnCode;
     }
     unsigned long seh = 0;
-    const int rc = m_pfnMoPoolStep(object, objectId, stepIndex, outLat, outLon, &seh);
+    const int rc = safeMoPoolStep(m_pfnMoPoolStep, object, objectId, stepIndex, outLat, outLon, &seh);
     if (exceptionCode) *exceptionCode = seh;
     return rc;
 }
@@ -1384,6 +1564,6 @@ void MultiObjectHarness::DestroyLiveObject(void* object, int objectId,
         return;
     }
     unsigned long seh = 0;
-    m_pfnMoPoolDestroy(object, objectId, &seh);
+    safeMoPoolDestroy(m_pfnMoPoolDestroy, object, objectId, &seh);
     if (exceptionCode) *exceptionCode = seh;
 }

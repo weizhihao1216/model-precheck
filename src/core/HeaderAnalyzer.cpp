@@ -286,7 +286,40 @@ std::vector<HeaderFunctionDecl> HeaderAnalyzer::ExtractFunctionDeclarations(cons
 
     // Avoid std::regex here: MSVC regex can stack-overflow on large headers.
     std::string text = content;
-    // Strip // and /* */ comments (rough) to reduce false positives
+    // Strip preprocessor lines (#... with line continuations), // and /* */ comments (emitting space), and literals
+    {
+        std::string noPp;
+        noPp.reserve(text.size());
+        bool atLineStart = true;
+        bool inPp = false;
+        for (size_t i = 0; i < text.size(); ++i) {
+            char ch = text[i];
+            if (inPp) {
+                if (ch == '\n') {
+                    // Check if previous non-\r char was '\'
+                    size_t p = i;
+                    while (p > 0 && text[p - 1] == '\r') --p;
+                    if (p == 0 || text[p - 1] != '\\') {
+                        inPp = false;
+                        atLineStart = true;
+                    }
+                    noPp.push_back('\n');
+                } else {
+                    noPp.push_back(' ');
+                }
+                continue;
+            }
+            if (atLineStart && ch == '#') {
+                inPp = true;
+                noPp.push_back(' ');
+                continue;
+            }
+            if (ch == '\n') atLineStart = true;
+            else if (ch != ' ' && ch != '\t' && ch != '\r') atLineStart = false;
+            noPp.push_back(ch);
+        }
+        text.swap(noPp);
+    }
     {
         std::string out;
         out.reserve(text.size());
@@ -294,8 +327,12 @@ std::vector<HeaderFunctionDecl> HeaderAnalyzer::ExtractFunctionDeclarations(cons
             if (i + 1 < text.size() && text[i] == '/' && text[i + 1] == '/') {
                 while (i < text.size() && text[i] != '\n') ++i;
             } else if (i + 1 < text.size() && text[i] == '/' && text[i + 1] == '*') {
+                out.push_back(' ');
                 i += 2;
-                while (i + 1 < text.size() && !(text[i] == '*' && text[i + 1] == '/')) ++i;
+                while (i + 1 < text.size() && !(text[i] == '*' && text[i + 1] == '/')) {
+                    if (text[i] == '\n') out.push_back('\n');
+                    ++i;
+                }
                 if (i + 1 < text.size()) i += 2;
             } else if (text[i] == '"' || text[i] == '\'') {
                 char q = text[i++];
@@ -312,11 +349,45 @@ std::vector<HeaderFunctionDecl> HeaderAnalyzer::ExtractFunctionDeclarations(cons
         text.swap(out);
     }
 
+    // Track brace scopes: only extract declarations at top-level, extern "C" {}, or namespace {} scope.
+    std::vector<bool> scopeIsDeclAllowed;
+    auto inDeclScope = [&]() -> bool {
+        for (bool ok : scopeIsDeclAllowed) {
+            if (!ok) return false;
+        }
+        return true;
+    };
+
     std::set<std::string> seenNames;
     const size_t n = text.size();
     for (size_t i = 0; i < n; ) {
+        if (text[i] == '{') {
+            // Check if this opens an extern "C" { or namespace ... { block
+            size_t b = i;
+            while (b > 0 && std::isspace(static_cast<unsigned char>(text[b - 1]))) --b;
+            std::string before = text.substr(b > 64 ? b - 64 : 0, b > 64 ? 64 : b);
+            bool allowed = false;
+            if (before.find("extern") != std::string::npos) {
+                allowed = true;
+            } else if (before.find("namespace") != std::string::npos
+                       && before.find("struct") == std::string::npos
+                       && before.find("class") == std::string::npos
+                       && before.find("enum") == std::string::npos
+                       && before.find("union") == std::string::npos) {
+                allowed = true;
+            }
+            scopeIsDeclAllowed.push_back(allowed);
+            ++i;
+            continue;
+        }
+        if (text[i] == '}') {
+            if (!scopeIsDeclAllowed.empty()) scopeIsDeclAllowed.pop_back();
+            ++i;
+            continue;
+        }
         // Find next '(' that looks like a function declarator ending with ");"
         if (text[i] != '(') { ++i; continue; }
+        if (!inDeclScope()) { ++i; continue; }
 
         // Walk back to get identifier name
         size_t nameEnd = i;
@@ -567,13 +638,15 @@ size_t MatchingBrace(const std::string& text, size_t opening) {
     return std::string::npos;
 }
 
+bool IsIdentChar(char ch);
+
 std::string NamespaceAt(const std::string& text, size_t position) {
     struct Scope { std::string name; };
     std::vector<Scope> scopes;
     size_t cursor = 0;
     while (cursor < position) {
         const bool boundaryBefore = cursor == 0
-            || !std::isalnum(static_cast<unsigned char>(text[cursor - 1]));
+            || !IsIdentChar(text[cursor - 1]);
         if (boundaryBefore && text.compare(cursor, 9, "namespace") == 0
             && cursor + 9 < position
             && std::isspace(static_cast<unsigned char>(text[cursor + 9]))) {
@@ -582,8 +655,7 @@ std::string NamespaceAt(const std::string& text, size_t position) {
                 && std::isspace(static_cast<unsigned char>(text[current]))) ++current;
             size_t nameBegin = current;
             while (current < position
-                && (std::isalnum(static_cast<unsigned char>(text[current]))
-                    || text[current] == '_')) ++current;
+                && (IsIdentChar(text[current]) || text[current] == ':')) ++current;
             const std::string name = text.substr(nameBegin, current - nameBegin);
             while (current < position
                 && std::isspace(static_cast<unsigned char>(text[current]))) ++current;
@@ -652,6 +724,9 @@ void CollectTypeDefs(const std::string& code, const std::string& path,
             if (WordAt(code, afterKind, "class")) {
                 kind = "enum class";
                 afterKind += 5;
+            } else if (WordAt(code, afterKind, "struct")) {
+                kind = "enum struct";
+                afterKind += 6;
             } else {
                 kind = "enum";
             }
@@ -660,13 +735,64 @@ void CollectTypeDefs(const std::string& code, const std::string& path,
             continue;
         }
 
-        size_t p = SkipSpaces(code, afterKind);
-        if (p >= code.size() || !IsIdentStart(code[p])) { ++i; continue; }
-        const size_t nameBegin = p;
-        while (p < code.size() && IsIdentChar(code[p])) ++p;
-        const std::string name = code.substr(nameBegin, p - nameBegin);
+        // Check if preceded by typedef
+        bool isTypedef = false;
+        {
+            size_t tb = i;
+            while (tb > 0 && std::isspace(static_cast<unsigned char>(code[tb - 1]))) --tb;
+            if (tb >= 7 && code.compare(tb - 7, 7, "typedef") == 0
+                && (tb == 7 || !IsIdentChar(code[tb - 8]))) {
+                isTypedef = true;
+            }
+        }
 
-        p = SkipSpaces(code, p);
+        size_t p = SkipSpaces(code, afterKind);
+        // Skip optional __declspec(...) or uppercase export API macro before the type name
+        for (int attrTry = 0; attrTry < 3 && p < code.size(); ++attrTry) {
+            if (WordAt(code, p, "__declspec")) {
+                p = SkipSpaces(code, p + 10);
+                if (p < code.size() && code[p] == '(') {
+                    int pd = 1;
+                    ++p;
+                    while (p < code.size() && pd > 0) {
+                        if (code[p] == '(') ++pd;
+                        else if (code[p] == ')') --pd;
+                        ++p;
+                    }
+                    p = SkipSpaces(code, p);
+                    continue;
+                }
+            }
+            if (IsIdentStart(code[p])) {
+                size_t probe = p;
+                while (probe < code.size() && IsIdentChar(code[probe])) ++probe;
+                size_t afterProbe = SkipSpaces(code, probe);
+                if (afterProbe < code.size() && IsIdentStart(code[afterProbe])
+                    && !WordAt(code, afterProbe, "final")) {
+                    const std::string maybeMacro = code.substr(p, probe - p);
+                    bool allUpper = !maybeMacro.empty();
+                    for (char ch : maybeMacro) {
+                        if (std::islower(static_cast<unsigned char>(ch))) { allUpper = false; break; }
+                    }
+                    if (allUpper) {
+                        p = afterProbe;
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+
+        std::string name;
+        if (p < code.size() && IsIdentStart(code[p])) {
+            const size_t nameBegin = p;
+            while (p < code.size() && IsIdentChar(code[p])) ++p;
+            name = code.substr(nameBegin, p - nameBegin);
+            p = SkipSpaces(code, p);
+            if (WordAt(code, p, "final")) {
+                p = SkipSpaces(code, p + 5);
+            }
+        }
         // Optional base-clause: skip until '{' or ';'
         if (p < code.size() && code[p] == ':') {
             while (p < code.size() && code[p] != '{' && code[p] != ';') ++p;
@@ -677,6 +803,19 @@ void CollectTypeDefs(const std::string& code, const std::string& path,
         const size_t opening = p;
         const size_t closing = MatchingBrace(code, opening);
         if (closing == std::string::npos) { ++i; continue; }
+
+        // Handle anonymous `typedef struct/union/enum { ... } Alias;`
+        if (name.empty()) {
+            if (isTypedef) {
+                size_t ap = SkipSpaces(code, closing + 1);
+                if (ap < code.size() && IsIdentStart(code[ap])) {
+                    size_t aBegin = ap;
+                    while (ap < code.size() && IsIdentChar(code[ap])) ++ap;
+                    name = code.substr(aBegin, ap - aBegin);
+                }
+            }
+            if (name.empty()) { ++i; continue; }
+        }
 
         const std::string nameSpace = NamespaceAt(code, i);
         ParsedHeaderType type;
@@ -742,7 +881,7 @@ void CollectUseNamespaceMacros(const std::string& code, const std::string& path,
         while (i < code.size() && IsIdentChar(code[i])) ++i;
         const std::string tok = code.substr(begin, i - begin);
         if (tok.size() < 14) continue;
-        if (tok.compare(tok.size() - 13, 13, "_USE_NAMESPACE") != 0) continue;
+        if (tok.compare(tok.size() - 14, 14, "_USE_NAMESPACE") != 0) continue;
         bool allUpper = true;
         for (char ch : tok) {
             if (std::islower(static_cast<unsigned char>(ch))) { allUpper = false; break; }
@@ -780,27 +919,60 @@ void CollectNonInlineFunctionBodies(const std::string& code, const std::string& 
             continue;
         }
 
-        // Scan modifiers immediately before the name (bounded)
+        // Skip preprocessor lines (#define, etc.)
+        {
+            size_t ls = nameBegin;
+            while (ls > 0 && code[ls - 1] != '\n') --ls;
+            size_t fn = SkipSpaces(code, ls);
+            if (fn < n && code[fn] == '#') { ++i; continue; }
+        }
+
+        // Skip constructor initializer lists like `C() : Base(x) {}`
+        {
+            size_t prev = nameBegin;
+            while (prev > 0 && std::isspace(static_cast<unsigned char>(code[prev - 1]))) --prev;
+            if (prev > 0 && code[prev - 1] == ':') {
+                // Distinguish scope resolution `::` from single `:`
+                if (prev < 2 || code[prev - 2] != ':') {
+                    ++i;
+                    continue;
+                }
+            }
+        }
+
+        // Scan modifiers backward across pointers, refs, scope, and template args (bounded)
         size_t scan = nameBegin;
-        while (scan > 0 && std::isspace(static_cast<unsigned char>(code[scan - 1]))) --scan;
         bool banned = false;
-        for (int attempt = 0; attempt < 6 && scan > 0; ++attempt) {
-            size_t wEnd = scan;
-            size_t wBegin = wEnd;
-            while (wBegin > 0 && IsIdentChar(code[wBegin - 1])) --wBegin;
-            if (wBegin >= wEnd) break;
-            const std::string w = code.substr(wBegin, wEnd - wBegin);
-            if (w == "inline" || w == "static" || w == "constexpr" || w == "template") {
-                banned = true;
-                break;
+        int angleDepth = 0;
+        for (int steps = 0; steps < 200 && scan > 0; ++steps) {
+            char c = code[scan - 1];
+            if (c == ';' || c == '{' || c == '}' || c == '#') break;
+            if (c == '>') { ++angleDepth; --scan; continue; }
+            if (c == '<') {
+                if (angleDepth > 0) --angleDepth;
+                --scan;
+                continue;
             }
-            if (w == "struct" || w == "class" || w == "enum" || w == "union"
-                || w == "namespace" || w == "typedef") {
-                banned = true;
-                break;
+            if (angleDepth > 0 || std::isspace(static_cast<unsigned char>(c))
+                || c == '*' || c == '&' || c == ':' || c == ',') {
+                --scan;
+                continue;
             }
-            scan = wBegin;
-            while (scan > 0 && std::isspace(static_cast<unsigned char>(code[scan - 1]))) --scan;
+            if (IsIdentChar(c)) {
+                size_t wEnd = scan;
+                size_t wBegin = wEnd;
+                while (wBegin > 0 && IsIdentChar(code[wBegin - 1])) --wBegin;
+                const std::string w = code.substr(wBegin, wEnd - wBegin);
+                if (w == "inline" || w == "static" || w == "constexpr" || w == "template"
+                    || w == "struct" || w == "class" || w == "enum" || w == "union"
+                    || w == "namespace" || w == "typedef") {
+                    banned = true;
+                    break;
+                }
+                scan = wBegin;
+                continue;
+            }
+            break;
         }
         if (banned) { ++i; continue; }
 
@@ -815,6 +987,42 @@ void CollectNonInlineFunctionBodies(const std::string& code, const std::string& 
         }
         if (depth != 0) { ++i; continue; }
         size_t k = SkipSpaces(code, j);
+        // Skip optional trailing qualifiers (const, volatile, noexcept, override, final, throw(...))
+        for (int qTry = 0; qTry < 6 && k < n; ++qTry) {
+            if (WordAt(code, k, "const")) { k = SkipSpaces(code, k + 5); continue; }
+            if (WordAt(code, k, "volatile")) { k = SkipSpaces(code, k + 8); continue; }
+            if (WordAt(code, k, "override")) { k = SkipSpaces(code, k + 8); continue; }
+            if (WordAt(code, k, "final")) { k = SkipSpaces(code, k + 5); continue; }
+            if (WordAt(code, k, "noexcept")) {
+                k = SkipSpaces(code, k + 8);
+                if (k < n && code[k] == '(') {
+                    int nd = 1;
+                    ++k;
+                    while (k < n && nd > 0) {
+                        if (code[k] == '(') ++nd;
+                        else if (code[k] == ')') --nd;
+                        ++k;
+                    }
+                    k = SkipSpaces(code, k);
+                }
+                continue;
+            }
+            if (WordAt(code, k, "throw")) {
+                k = SkipSpaces(code, k + 5);
+                if (k < n && code[k] == '(') {
+                    int nd = 1;
+                    ++k;
+                    while (k < n && nd > 0) {
+                        if (code[k] == '(') ++nd;
+                        else if (code[k] == ')') --nd;
+                        ++k;
+                    }
+                    k = SkipSpaces(code, k);
+                }
+                continue;
+            }
+            break;
+        }
         if (k >= n || code[k] != '{') { ++i; continue; }
 
         // Skip if inside a previously collected type body
@@ -848,8 +1056,17 @@ HeaderConflictReport HeaderAnalyzer::AnalyzeHeaderSet(
     HeaderConflictReport report;
     std::vector<ParsedHeaderType> allTypes;
     constexpr size_t kMaxHeaderBytes = 4 * 1024 * 1024;
+    std::set<std::string> seenCanonicalPaths;
 
     for (const std::string& path : headerPaths) {
+        std::string canonical = path;
+        for (char& ch : canonical) {
+            if (ch == '\\') ch = '/';
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        if (!seenCanonicalPaths.insert(canonical).second) {
+            continue;
+        }
         const std::wstring wPath = Utf8ToWidePath(path);
         std::ifstream file(wPath.c_str(), std::ios::binary | std::ios::ate);
         if (!file.is_open()) {

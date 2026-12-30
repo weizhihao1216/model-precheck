@@ -1,6 +1,6 @@
-import QtQuick 2.11
-import QtQuick.Controls 2.4
-import QtQuick.Layouts 1.11
+import QtQuick 2.14
+import QtQuick.Controls 2.14
+import QtQuick.Layouts 1.14
 import "NumberFormat.js" as NumberFormat
 
 // 判定容差输入：白底描边输入框 + 右侧一对可点击的上下箭头。
@@ -29,6 +29,9 @@ RowLayout {
 
     // 按 10 倍调整：在十进制文本上移位，避免 double 乘除 10 带来的精度尾巴。
     function stepMagnitude(up) {
+        if (valueField.activeFocus && valueField.text.trim().length > 0) {
+            control.value = clampValue(valueField.text.trim())
+        }
         var shifted = NumberFormat.shiftDecimal(NumberFormat.toPlain(control.value), up ? 1 : -1)
         applyValue(Number(shifted))
     }
@@ -38,6 +41,7 @@ RowLayout {
         valueField.text = NumberFormat.toPlain(control.value)
     }
 
+    onValueChanged: if (!valueField.activeFocus) syncText()
     Component.onCompleted: syncText()
 
     AppTextField {

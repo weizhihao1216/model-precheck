@@ -30,26 +30,69 @@ std::string lower(std::string value) {
     return value;
 }
 
+bool isIdentChar(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+}
+
+void eraseQualifierWord(std::string& type, const char* word) {
+    const size_t wlen = std::strlen(word);
+    size_t pos = 0;
+    while ((pos = type.find(word, pos)) != std::string::npos) {
+        const bool okBefore = (pos == 0 || !isIdentChar(type[pos - 1]));
+        const bool okAfter = (pos + wlen >= type.size() || !isIdentChar(type[pos + wlen]));
+        if (okBefore && okAfter) {
+            type.erase(pos, wlen);
+        } else {
+            pos += wlen;
+        }
+    }
+}
+
 std::string baseType(std::string type) {
-    const std::vector<std::string> remove = {
-        "const", "volatile", "struct", "class", "__restrict", "__restrict__"
+    const char* remove[] = {
+        "__restrict__", "__restrict", "const", "volatile", "struct", "class"
     };
-    for (const auto& token : remove) {
-        size_t position = std::string::npos;
-        while ((position = type.find(token)) != std::string::npos)
-            type.erase(position, token.size());
+    for (const char* token : remove) {
+        eraseQualifierWord(type, token);
     }
     type.erase(std::remove(type.begin(), type.end(), '*'), type.end());
     type.erase(std::remove(type.begin(), type.end(), '&'), type.end());
     return trim(type);
 }
 
-QString stripComments(QString text) {
-    text.replace(QRegularExpression(QStringLiteral(R"(/\*[\s\S]*?\*/)")),
-                 QStringLiteral(" "));
-    text.replace(QRegularExpression(QStringLiteral(R"(//[^\r\n]*)")),
-                 QStringLiteral(" "));
-    return text;
+QString stripComments(const QString& text) {
+    QString out;
+    out.reserve(text.size());
+    const int n = text.size();
+    for (int i = 0; i < n; ) {
+        if (i + 1 < n && text[i] == '/' && text[i + 1] == '/') {
+            while (i < n && text[i] != '\n') ++i;
+            out.append(' ');
+        } else if (i + 1 < n && text[i] == '/' && text[i + 1] == '*') {
+            out.append(' ');
+            i += 2;
+            while (i + 1 < n && !(text[i] == '*' && text[i + 1] == '/')) {
+                if (text[i] == '\n') out.append('\n');
+                ++i;
+            }
+            if (i + 1 < n) i += 2;
+        } else if (text[i] == '"' || text[i] == '\'') {
+            const QChar q = text[i++];
+            out.append(q);
+            while (i < n) {
+                const QChar c = text[i++];
+                out.append(c);
+                if (c == '\\' && i < n) {
+                    out.append(text[i++]);
+                } else if (c == q) {
+                    break;
+                }
+            }
+        } else {
+            out.append(text[i++]);
+        }
+    }
+    return out;
 }
 
 QStringList splitParameters(const QString& text) {
@@ -246,7 +289,10 @@ InterfaceHeaderSchema InterfaceSchemaAnalyzer::Analyze(
         schema.warnings.push_back("无法读取头文件");
         return schema;
     }
-    const QString source = stripComments(QString::fromUtf8(file.readAll()));
+    const QByteArray raw = file.readAll();
+    QString decoded = qDecodeLog(std::string(raw.constData(), static_cast<size_t>(raw.size())));
+    if (decoded.startsWith(QChar(0xFEFF))) decoded.remove(0, 1);
+    const QString source = stripComments(decoded);
     const bool hasExternC = source.contains(
         QRegularExpression(QStringLiteral(R"(extern\s*"C")")));
     int currentPack = 0;
@@ -265,21 +311,56 @@ InterfaceHeaderSchema InterfaceSchemaAnalyzer::Analyze(
             !match.captured(3).isEmpty() ? match.captured(3) : match.captured(1));
         structure.pack = currentPack;
         const QString body = match.captured(2);
-        for (const QString& rawField : body.split(';', QT_SKIP_EMPTY_PARTS)) {
-            QString fieldText = rawField.trimmed();
+        for (const QString& rawField : body.split(';', Qt::SkipEmptyParts)) {
+            // Strip preprocessor lines and access specifiers (public:/private:/protected:)
+            QStringList cleanedLines;
+            for (const QString& line : rawField.split('\n')) {
+                const QString t = line.trimmed();
+                if (t.isEmpty() || t.startsWith('#')) continue;
+                cleanedLines.push_back(t);
+            }
+            QString fieldText = cleanedLines.join(' ').trimmed();
+            fieldText.remove(QRegularExpression(
+                QStringLiteral(R"(^(?:public|private|protected)\s*:\s*)")));
             if (fieldText.isEmpty() || fieldText.contains('(')
                 || fieldText.contains('{')) continue;
-            QRegularExpression fieldExpression(QStringLiteral(
-                R"(^(.+?)\s+([A-Za-z_]\w*)\s*(?:\[\s*(\d+)\s*\])?$)"));
-            const auto fieldMatch = fieldExpression.match(fieldText);
-            if (!fieldMatch.hasMatch()) continue;
-            InterfaceFieldSchema field;
-            field.type = qToUtf8(fieldMatch.captured(1).trimmed());
-            field.name = qToUtf8(fieldMatch.captured(2));
-            field.arrayLength = fieldMatch.captured(3).toInt();
-            field.pointerDepth = static_cast<int>(
-                std::count(field.type.begin(), field.type.end(), '*'));
-            structure.fields.push_back(field);
+            // Handle comma-separated declarators (e.g., double lat, lon;)
+            const QStringList declarators = fieldText.split(',', Qt::SkipEmptyParts);
+            QString baseFieldType;
+            for (int di = 0; di < declarators.size(); ++di) {
+                QString part = declarators[di].trimmed();
+                part.remove(QRegularExpression(QStringLiteral(R"(\s*=\s*.+$)")));
+                if (part.isEmpty()) continue;
+                if (di == 0) {
+                    QRegularExpression fieldExpression(QStringLiteral(
+                        R"(^(.+?[\s\*&]+)([A-Za-z_]\w*)\s*(?:\[\s*(\d+)\s*\])?$)"));
+                    const auto fieldMatch = fieldExpression.match(part);
+                    if (!fieldMatch.hasMatch()) break;
+                    InterfaceFieldSchema field;
+                    QString rawType = fieldMatch.captured(1).trimmed();
+                    baseFieldType = rawType;
+                    baseFieldType.remove(QRegularExpression(QStringLiteral(R"([\*&\s]+$)")));
+                    field.type = qToUtf8(rawType);
+                    field.name = qToUtf8(fieldMatch.captured(2));
+                    field.arrayLength = fieldMatch.captured(3).toInt();
+                    field.pointerDepth = static_cast<int>(
+                        std::count(field.type.begin(), field.type.end(), '*'));
+                    structure.fields.push_back(field);
+                } else {
+                    QRegularExpression extraExpr(QStringLiteral(
+                        R"(^([\*&\s]*)([A-Za-z_]\w*)\s*(?:\[\s*(\d+)\s*\])?$)"));
+                    const auto extraMatch = extraExpr.match(part);
+                    if (!extraMatch.hasMatch()) continue;
+                    InterfaceFieldSchema field;
+                    QString rawType = (baseFieldType + extraMatch.captured(1)).trimmed();
+                    field.type = qToUtf8(rawType);
+                    field.name = qToUtf8(extraMatch.captured(2));
+                    field.arrayLength = extraMatch.captured(3).toInt();
+                    field.pointerDepth = static_cast<int>(
+                        std::count(field.type.begin(), field.type.end(), '*'));
+                    structure.fields.push_back(field);
+                }
+            }
         }
         if (!structure.name.empty()) schema.structs.push_back(structure);
     }
@@ -311,11 +392,45 @@ InterfaceHeaderSchema InterfaceSchemaAnalyzer::Analyze(
                     QStringLiteral(R"(([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*$)"));
                 const auto nameMatch = nameExpression.match(parameterTextOne);
                 InterfaceParameterSchema parameter;
+                bool treatAsName = false;
                 if (nameMatch.hasMatch()) {
-                    parameter.name = qToUtf8(nameMatch.captured(1));
-                    parameter.type = qToUtf8(
-                        parameterTextOne.left(nameMatch.capturedStart(1)).trimmed());
-                } else {
+                    const QString prefixPart = parameterTextOne.left(nameMatch.capturedStart(1)).trimmed();
+                    const QString candidateName = nameMatch.captured(1);
+                    static const std::set<QString> typeKeywords = {
+                        QStringLiteral("void"), QStringLiteral("char"), QStringLiteral("short"),
+                        QStringLiteral("int"), QStringLiteral("long"), QStringLiteral("float"),
+                        QStringLiteral("double"), QStringLiteral("bool"), QStringLiteral("signed"),
+                        QStringLiteral("unsigned"), QStringLiteral("const"), QStringLiteral("volatile"),
+                        QStringLiteral("struct"), QStringLiteral("class"), QStringLiteral("enum")
+                    };
+                    if (!prefixPart.isEmpty() && typeKeywords.count(candidateName) == 0) {
+                        treatAsName = true;
+                        // Ensure prefix isn't solely bare qualifiers (e.g. "unsigned int", "const char")
+                        if (prefixPart.contains('*') || prefixPart.contains('&')
+                            || !prefixPart.split(QRegularExpression(QStringLiteral(R"(\s+)")),
+                                                 Qt::SkipEmptyParts).isEmpty()) {
+                            const QStringList words = prefixPart.split(
+                                QRegularExpression(QStringLiteral(R"(\s+)")), Qt::SkipEmptyParts);
+                            bool onlyBareMods = true;
+                            for (const QString& w : words) {
+                                if (w != "const" && w != "volatile" && w != "unsigned"
+                                    && w != "signed" && w != "long" && w != "short"
+                                    && w != "struct" && w != "class" && w != "enum") {
+                                    onlyBareMods = false;
+                                    break;
+                                }
+                            }
+                            if (onlyBareMods && typeKeywords.count(candidateName) > 0) {
+                                treatAsName = false;
+                            }
+                        }
+                    }
+                    if (treatAsName) {
+                        parameter.name = qToUtf8(candidateName);
+                        parameter.type = qToUtf8(prefixPart);
+                    }
+                }
+                if (!treatAsName) {
                     parameter.name = "arg" + std::to_string(unnamedIndex);
                     parameter.type = qToUtf8(parameterTextOne.trimmed());
                 }
@@ -398,16 +513,20 @@ InterfaceMappingProfile InterfaceSchemaAnalyzer::Suggest(
             parameterBinding.typeName = parameter.type;
             const std::string type = baseType(parameter.type);
             const InterfaceStructSchema* structure = FindStruct(schema, type);
-            if (i == 0 && parameter.pointerDepth > 0
+            const bool looksLikeHandle = create != nullptr
+                || type == "void"
+                || lower(parameter.type).find("handle") != std::string::npos;
+            if (i == 0 && parameter.pointerDepth > 0 && looksLikeHandle
                 && (!structure || type == baseType(profile.handleType))) {
                 parameterBinding.source = MappingValueSource::Handle;
                 profile.handleType = parameter.type;
             } else if (structure && parameter.pointerDepth > 0) {
-                parameterBinding.source = isStep
-                    ? MappingValueSource::OutputStructPointer
-                    : MappingValueSource::InputStructPointer;
-                if (isStep) profile.outputStructType = structure->name;
-                else profile.inputStructType = structure->name;
+                const bool useAsInput = !isStep || parameter.isConst;
+                parameterBinding.source = useAsInput
+                    ? MappingValueSource::InputStructPointer
+                    : MappingValueSource::OutputStructPointer;
+                if (useAsInput) profile.inputStructType = structure->name;
+                else profile.outputStructType = structure->name;
             } else if (lower(parameter.name).find("dt") != std::string::npos) {
                 parameterBinding.source = MappingValueSource::DeltaTime;
             } else if (lower(parameter.name).find("step") != std::string::npos) {

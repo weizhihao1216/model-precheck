@@ -6,6 +6,7 @@
 #include <sstream>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 static void FinalizeReport(ConcurrencyTestReport& report) {
     report.crashed = report.exceptionCount > 0;
@@ -135,10 +136,27 @@ ConcurrencyTestReport ConcurrencyTester::Run(UserCodeHarness& harness, const Con
     for (int i = 0; i < report.workerCount; ++i) {
         ConcurrencyThreadResult& tr = results[static_cast<size_t>(i)];
         const Baseline& b = baselines[static_cast<size_t>(i)];
-        if (!tr.exceptionOccurred && !tr.userReportedFail && b.ok && !b.seh && b.ret == 0) {
+        if (!tr.exceptionOccurred && !tr.userReportedFail) {
+            if (!b.ok || b.seh || b.ret != 0) {
+                tr.userReportedFail = true;
+                tr.errorLog = "单线程基准运行失败，无法完成竞态比对: "
+                    + (b.err.empty() ? ("ret=" + std::to_string(b.ret)) : b.err);
+                continue;
+            }
+            const bool nonFinite = !std::isfinite(threadLats[static_cast<size_t>(i)])
+                || !std::isfinite(threadLons[static_cast<size_t>(i)])
+                || !std::isfinite(threadCsums[static_cast<size_t>(i)])
+                || !std::isfinite(b.lat) || !std::isfinite(b.lon) || !std::isfinite(b.csum);
             double dLat = std::abs(threadLats[static_cast<size_t>(i)] - b.lat);
             double dLon = std::abs(threadLons[static_cast<size_t>(i)] - b.lon);
             double dCsum = std::abs(threadCsums[static_cast<size_t>(i)] - b.csum);
+            if (nonFinite || !std::isfinite(dLat) || !std::isfinite(dLon) || !std::isfinite(dCsum)) {
+                tr.deviation = std::numeric_limits<double>::infinity();
+                tr.userReportedFail = true;
+                tr.dataRaceDetected = true;
+                tr.errorLog = "检测到非有限输出 (NaN/Inf)，判定为并发异常/数据竞态";
+                continue;
+            }
             double maxDev = (std::max)({ dLat, dLon, dCsum });
             tr.deviation = maxDev;
 
@@ -305,10 +323,27 @@ ConcurrencyTestReport ConcurrencyTester::RunMultiModel(const ConcurrencyTestConf
     for (size_t i = 0; i < jobs.size(); ++i) {
         ConcurrencyThreadResult& tr = results[i];
         const Baseline& b = baselines[i];
-        if (!tr.exceptionOccurred && !tr.userReportedFail && b.ok && !b.seh && b.ret == 0) {
+        if (!tr.exceptionOccurred && !tr.userReportedFail) {
+            if (!b.ok || b.seh || b.ret != 0) {
+                tr.userReportedFail = true;
+                tr.errorLog = "单线程基准运行失败，无法完成竞态比对: "
+                    + (b.err.empty() ? ("ret=" + std::to_string(b.ret)) : b.err);
+                continue;
+            }
+            const bool nonFinite = !std::isfinite(threadLats[i])
+                || !std::isfinite(threadLons[i])
+                || !std::isfinite(threadCsums[i])
+                || !std::isfinite(b.lat) || !std::isfinite(b.lon) || !std::isfinite(b.csum);
             double dLat = std::abs(threadLats[i] - b.lat);
             double dLon = std::abs(threadLons[i] - b.lon);
             double dCsum = std::abs(threadCsums[i] - b.csum);
+            if (nonFinite || !std::isfinite(dLat) || !std::isfinite(dLon) || !std::isfinite(dCsum)) {
+                tr.deviation = std::numeric_limits<double>::infinity();
+                tr.userReportedFail = true;
+                tr.dataRaceDetected = true;
+                tr.errorLog = "检测到非有限输出 (NaN/Inf)，判定为多型号并发异常/数据竞态";
+                continue;
+            }
             double maxDev = (std::max)({ dLat, dLon, dCsum });
             tr.deviation = maxDev;
 

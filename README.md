@@ -132,11 +132,10 @@
 
 ## 2. 技术栈与开发环境
 
-- **基准构建与发布环境**：Visual Studio 2022 (MSVC v143 x64) + Qt 5.14.2 (x64)
-- **兼容编译环境**：Visual Studio 2017+ (MSVC v141) / Visual Studio 2022 (MSVC v143)，Qt 5.11 / Qt 5.14+（统一使用 MSVC 14.x 运行时，二进制 ABI 保持完全兼容）
+- **唯一构建与发布环境**：Visual Studio 2022 (MSVC v143 x64) + Qt 5.14.2 (x64)（不再兼容其他 Qt/VS 版本）
 - **编译参数**：MSVC `/utf-8`，`NOMINMAX`，C++14 标准
 - **UI 架构**：QML（Qt Quick Controls 2）+ Qt Charts，入口控制器 `QmlAppController`
-- **构建系统**：CMake 3.12+；一键自动化构建发布脚本 `build.bat` / `package.bat`（默认优先使用 VS2022 与 Qt 5.14）
+- **构建系统**：CMake 3.12+；一键自动化构建发布脚本 `build.bat` / `package.bat`（强制使用 MSVC v143 与 Qt 5.14）
 - **底层系统 API**：Win32 PE、`LoadLibraryExW`、MSVC 结构化异常处理 (SEH)、`psapi`
 
 ---

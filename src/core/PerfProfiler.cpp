@@ -6,12 +6,14 @@
 #include "../utils/QtEncoding.h"
 
 PerfProfilerWorker::PerfProfilerWorker(UserCodeHarness* harness, int totalRuns, double targetHz,
-                                       uint32_t randomSeed, double maxMemoryDeltaMB)
+                                       uint32_t randomSeed, double maxMemoryDeltaMB,
+                                       std::shared_ptr<std::atomic<bool>> cancelFlag)
     : m_pHarness(harness)
     , m_totalRuns(totalRuns)
     , m_targetHz(targetHz)
     , m_randomSeed(randomSeed)
-    , m_maxMemoryDeltaMB(maxMemoryDeltaMB) {
+    , m_maxMemoryDeltaMB(maxMemoryDeltaMB)
+    , m_cancelFlag(std::move(cancelFlag)) {
 }
 
 PerfProfilerWorker::~PerfProfilerWorker() = default;
@@ -71,6 +73,12 @@ void PerfProfilerWorker::process() {
         .arg(kMaxWallClockSec, 0, 'f', 0));
 
     for (int i = 0; i < report.totalSteps; ++i) {
+        if (m_cancelFlag && m_cancelFlag->load()) {
+            emit logMessage(QString::fromUtf8("WARN: 收到取消请求，提前结束压测（已完成 %1/%2 次）")
+                .arg(report.completedSteps)
+                .arg(report.totalSteps));
+            break;
+        }
         uint32_t seed = m_randomSeed + static_cast<uint32_t>(i) * 9973u;
         RandomValueBlob blob = m_pHarness->Sample(seed);
 

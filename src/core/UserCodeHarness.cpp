@@ -169,14 +169,16 @@ std::string UserCodeHarness::FindVcVars64Bat() {
     if (GetFileAttributesW(vswhere.c_str()) == INVALID_FILE_ATTRIBUTES) {
         // Fallback common paths relative to %ProgramFiles% and %ProgramFiles(x86)%
         std::vector<std::wstring> candidates = {
+            base64 + L"\\Microsoft Visual Studio\\2022\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat",
+            base64 + L"\\Microsoft Visual Studio\\2022\\Professional\\VC\\Auxiliary\\Build\\vcvars64.bat",
+            base64 + L"\\Microsoft Visual Studio\\2022\\Enterprise\\VC\\Auxiliary\\Build\\vcvars64.bat",
+            base64 + L"\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat",
+            base86 + L"\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat",
             base64 + L"\\Microsoft Visual Studio\\18\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat",
             base64 + L"\\Microsoft Visual Studio\\18\\Professional\\VC\\Auxiliary\\Build\\vcvars64.bat",
             base64 + L"\\Microsoft Visual Studio\\18\\Enterprise\\VC\\Auxiliary\\Build\\vcvars64.bat",
             base64 + L"\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat",
-            base86 + L"\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat",
-            base64 + L"\\Microsoft Visual Studio\\2022\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat",
-            base64 + L"\\Microsoft Visual Studio\\2022\\Professional\\VC\\Auxiliary\\Build\\vcvars64.bat",
-            base86 + L"\\Microsoft Visual Studio\\2017\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat"
+            base86 + L"\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
         };
         for (const auto& c : candidates) {
             if (GetFileAttributesW(c.c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -188,48 +190,77 @@ std::string UserCodeHarness::FindVcVars64Bat() {
         }
         return {};
     }
-    // vswhere -latest -property installationPath
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-    HANDLE hRead = NULL, hWrite = NULL;
-    CreatePipe(&hRead, &hWrite, &sa, 0);
-    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
-
-    std::wstring cmd = L"\"" + vswhere + L"\" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath";
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = hWrite;
-    si.hStdError = hWrite;
-    PROCESS_INFORMATION pi{};
-    std::wstring mutableCmd = cmd;
-    if (!CreateProcessW(nullptr, &mutableCmd[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        CloseHandle(hRead); CloseHandle(hWrite);
-        return {};
-    }
-    CloseHandle(hWrite);
-    std::string out;
-    char buf[512];
-    DWORD rd = 0;
-    while (ReadFile(hRead, buf, sizeof(buf), &rd, nullptr) && rd > 0) {
-        out.append(buf, buf + rd);
-    }
-    WaitForSingleObject(pi.hProcess, 15000);
-    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(hRead);
-
-    // trim
-    while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) out.pop_back();
-    size_t b = 0;
-    while (b < out.size() && (out[b] == ' ' || out[b] == '\n' || out[b] == '\r')) ++b;
-    out = out.substr(b);
-    if (!out.empty()) {
-        std::string candidate = out + "\\VC\\Auxiliary\\Build\\vcvars64.bat";
-        if (GetFileAttributesW(Utf8ToWidePath(candidate).c_str()) != INVALID_FILE_ATTRIBUTES) {
-            return candidate;
+    auto queryVsWhere = [&](const std::wstring& versionRange) -> std::string {
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+        HANDLE hRead = NULL, hWrite = NULL;
+        if (!CreatePipe(&hRead, &hWrite, &sa, 0)) {
+            return {};
         }
-    }
-    return {};
+        SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+        std::wstring cmd = L"\"" + vswhere + L"\" -utf8 -version \"" + versionRange
+            + L"\" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = hWrite;
+        si.hStdError = hWrite;
+        PROCESS_INFORMATION pi{};
+        std::wstring mutableCmd = cmd;
+        if (!CreateProcessW(nullptr, &mutableCmd[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            CloseHandle(hRead); CloseHandle(hWrite);
+            return {};
+        }
+        CloseHandle(hWrite);
+        std::string out;
+        char buf[512];
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        for (;;) {
+            DWORD available = 0;
+            if (!PeekNamedPipe(hRead, nullptr, 0, nullptr, &available, nullptr)) break;
+            if (available > 0) {
+                DWORD rd = 0;
+                const DWORD want = available < sizeof(buf) ? available : static_cast<DWORD>(sizeof(buf));
+                if (!ReadFile(hRead, buf, want, &rd, nullptr) || rd == 0) break;
+                out.append(buf, buf + rd);
+            } else if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) {
+                while (PeekNamedPipe(hRead, nullptr, 0, nullptr, &available, nullptr) && available > 0) {
+                    DWORD rd = 0;
+                    const DWORD want = available < sizeof(buf) ? available : static_cast<DWORD>(sizeof(buf));
+                    if (!ReadFile(hRead, buf, want, &rd, nullptr) || rd == 0) break;
+                    out.append(buf, buf + rd);
+                }
+                break;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                TerminateProcess(pi.hProcess, 1);
+                WaitForSingleObject(pi.hProcess, 2000);
+                out.clear();
+                break;
+            }
+        }
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(hRead);
+
+        // trim
+        while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) out.pop_back();
+        size_t b = 0;
+        while (b < out.size() && (out[b] == ' ' || out[b] == '\n' || out[b] == '\r')) ++b;
+        out = out.substr(b);
+        if (!out.empty()) {
+            std::string candidate = out + "\\VC\\Auxiliary\\Build\\vcvars64.bat";
+            if (GetFileAttributesW(Utf8ToWidePath(candidate).c_str()) != INVALID_FILE_ATTRIBUTES) {
+                return candidate;
+            }
+        }
+        return {};
+    };
+
+    // Prioritize VS 2022 (17.x); fallback to newer VS (17.0+) carrying v143, never VS 2017 (15.x).
+    std::string found = queryVsWhere(L"[17.0,18.0)");
+    if (!found.empty()) return found;
+    return queryVsWhere(L"[17.0,");
 }
 
 std::string UserCodeHarness::GenerateSource(const UserHarnessConfig& config, const std::vector<RandomVarDef>& enabled) const {
@@ -246,9 +277,12 @@ std::string UserCodeHarness::GenerateUnifiedSource(const UserHarnessConfig& conf
     ss << "#include <cstdint>\n";
     ss << "#include <cstring>\n";
     ss << "#include <cmath>\n";
+    ss << "#include <limits>\n";
     ss << "#include <algorithm>\n";
+    ss << "#include <atomic>\n";
     ss << "#include <chrono>\n";
     ss << "#include <functional>\n";
+    ss << "#include <mutex>\n";
     ss << "#include <numeric>\n";
     ss << "#include <random>\n";
     ss << "#include <string>\n";
@@ -280,22 +314,27 @@ std::string UserCodeHarness::GenerateUnifiedSource(const UserHarnessConfig& conf
     ss << config.userMainBody << "\n\n";
 
     // Trajectory buffer available to the harness via RecordTrajectoryPoint(lat, lon)
+    ss << "static std::mutex g_trajMutex;\n";
     ss << "static std::vector<double> g_trajLat;\n";
     ss << "static std::vector<double> g_trajLon;\n";
-    ss << "static int g_trajCapture = 0;\n\n";
+    ss << "static std::atomic<int> g_trajCapture{0};\n\n";
     ss << "static void RecordTrajectoryPoint(double lat, double lon) {\n";
-    ss << "    if (!g_trajCapture) return;\n";
+    ss << "    if (!g_trajCapture.load(std::memory_order_relaxed)) return;\n";
+    ss << "    std::lock_guard<std::mutex> lock(g_trajMutex);\n";
     ss << "    g_trajLat.push_back(lat);\n";
     ss << "    g_trajLon.push_back(lon);\n";
     ss << "}\n\n";
     ss << "extern \"C\" __declspec(dllexport) void SetTrajectoryCapture(int on) {\n";
-    ss << "    g_trajCapture = on ? 1 : 0;\n";
+    ss << "    std::lock_guard<std::mutex> lock(g_trajMutex);\n";
+    ss << "    g_trajCapture.store(on ? 1 : 0, std::memory_order_release);\n";
     ss << "    if (on) { g_trajLat.clear(); g_trajLon.clear(); }\n";
     ss << "}\n\n";
     ss << "extern \"C\" __declspec(dllexport) int GetTrajectoryCount() {\n";
+    ss << "    std::lock_guard<std::mutex> lock(g_trajMutex);\n";
     ss << "    return static_cast<int>(g_trajLat.size());\n";
     ss << "}\n\n";
     ss << "extern \"C\" __declspec(dllexport) int GetTrajectoryPoint(int i, double* lat, double* lon) {\n";
+    ss << "    std::lock_guard<std::mutex> lock(g_trajMutex);\n";
     ss << "    if (i < 0 || i >= static_cast<int>(g_trajLat.size())) return 0;\n";
     ss << "    if (lat) *lat = g_trajLat[static_cast<size_t>(i)];\n";
     ss << "    if (lon) *lon = g_trajLon[static_cast<size_t>(i)];\n";
@@ -304,6 +343,18 @@ std::string UserCodeHarness::GenerateUnifiedSource(const UserHarnessConfig& conf
 
     // 与多对象 Harness 完全相同的分阶段 SEH 包装
     ss << "using UserMoObject = decltype(MoCreate(0, std::declval<const RandomBag&>()));\n\n";
+    ss << "static UserMoObject SafeMoCreate(int objectId, const RandomBag* random,\n";
+    ss << "                                 unsigned long* exceptionCode) {\n";
+    ss << "    __try {\n";
+    ss << "        *exceptionCode = 0;\n";
+    ss << "        return MoCreate(objectId, *random);\n";
+    ss << "    } __except (EXCEPTION_EXECUTE_HANDLER) {\n";
+    ss << "        unsigned long c = GetExceptionCode();\n";
+    ss << "        if (c == 0xC00000FD) _resetstkoflw();\n";
+    ss << "        *exceptionCode = c;\n";
+    ss << "        return UserMoObject{};\n";
+    ss << "    }\n";
+    ss << "}\n\n";
     ss << "static int SafeMoInit(UserMoObject object, int objectId, const RandomBag* random,\n";
     ss << "                      double dt, unsigned long* exceptionCode) {\n";
     ss << "    __try {\n";
@@ -342,14 +393,16 @@ std::string UserCodeHarness::GenerateUnifiedSource(const UserHarnessConfig& conf
     ss << "}\n\n";
 
     // ---------- 单对象生命周期（步数/步长运行期传入，与多对象语义一致） ----------
-    ss << "extern \"C\" __declspec(dllexport) int RunUserTest(\n";
+    ss << "extern \"C\" __declspec(dllexport) int RunUserTestEx(\n";
     ss << "    const double* dvals, int nd,\n";
     ss << "    const int* ivals, int ni,\n";
     ss << "    int stepCount, double dt,\n";
-    ss << "    double* outFinalLat, double* outFinalLon, double* outChecksum)\n";
+    ss << "    double* outFinalLat, double* outFinalLon, double* outChecksum,\n";
+    ss << "    unsigned long* outSehCode)\n";
     ss << "{\n";
+    ss << "    if (outSehCode) *outSehCode = 0;\n";
     ss << "    if (stepCount < 1) stepCount = 1;\n";
-    ss << "    if (dt <= 0.0) dt = 0.02;\n";
+    ss << "    if (!std::isfinite(dt) || dt <= 0.0) dt = 0.02;\n";
     ss << "    RandomBag R{};\n";
     int di = 0, ii = 0;
     for (const auto& v : enabled) {
@@ -361,20 +414,30 @@ std::string UserCodeHarness::GenerateUnifiedSource(const UserHarnessConfig& conf
             ++di;
         }
     }
-    ss << "    UserMoObject object = MoCreate(0, R);\n";
-    ss << "    unsigned long exceptionCode = 0;\n";
+    ss << "    unsigned long firstSeh = 0;\n";
+    ss << "    unsigned long createCode = 0;\n";
+    ss << "    UserMoObject object = SafeMoCreate(0, &R, &createCode);\n";
+    ss << "    if (createCode != 0) {\n";
+    ss << "        if (outSehCode) *outSehCode = createCode;\n";
+    ss << "        return -32000;\n";
+    ss << "    }\n";
     ss << "    if (!object) return -1003;\n";
+    ss << "    unsigned long exceptionCode = 0;\n";
     ss << "    int rc = SafeMoInit(object, 0, &R, dt, &exceptionCode);\n";
+    ss << "    if (exceptionCode != 0 && firstSeh == 0) firstSeh = exceptionCode;\n";
     ss << "    if (rc != 0 || exceptionCode != 0) {\n";
     ss << "        unsigned long destroyCode = 0;\n";
     ss << "        SafeMoDestroy(object, 0, &destroyCode);\n";
-    ss << "        return rc != 0 ? rc : -32000;\n";
+    ss << "        if (destroyCode != 0 && firstSeh == 0) firstSeh = destroyCode;\n";
+    ss << "        if (outSehCode) *outSehCode = firstSeh;\n";
+    ss << "        return firstSeh != 0 ? -32000 : rc;\n";
     ss << "    }\n";
     ss << "    double lastLat = 0.0, lastLon = 0.0, checksum = 0.0;\n";
     ss << "    for (int step = 0; step < stepCount; ++step) {\n";
     ss << "        double lat = 0.0;\n";
     ss << "        double lon = 0.0;\n";
     ss << "        rc = SafeMoStep(object, 0, step, dt, &R, &lat, &lon, &exceptionCode);\n";
+    ss << "        if (exceptionCode != 0 && firstSeh == 0) firstSeh = exceptionCode;\n";
     ss << "        if (rc != 0 || exceptionCode != 0) break;\n";
     ss << "        RecordTrajectoryPoint(lat, lon);\n";
     ss << "        lastLat = lat;\n";
@@ -383,11 +446,23 @@ std::string UserCodeHarness::GenerateUnifiedSource(const UserHarnessConfig& conf
     ss << "    }\n";
     ss << "    unsigned long destroyCode = 0;\n";
     ss << "    SafeMoDestroy(object, 0, &destroyCode);\n";
+    ss << "    if (destroyCode != 0 && firstSeh == 0) firstSeh = destroyCode;\n";
     ss << "    if (outFinalLat) *outFinalLat = lastLat;\n";
     ss << "    if (outFinalLon) *outFinalLon = lastLon;\n";
     ss << "    if (outChecksum) *outChecksum = checksum;\n";
-    ss << "    if (exceptionCode != 0) return -32000;\n";
+    ss << "    if (outSehCode) *outSehCode = firstSeh;\n";
+    ss << "    if (firstSeh != 0) return -32000;\n";
     ss << "    return rc;\n";
+    ss << "}\n\n";
+    ss << "extern \"C\" __declspec(dllexport) int RunUserTest(\n";
+    ss << "    const double* dvals, int nd,\n";
+    ss << "    const int* ivals, int ni,\n";
+    ss << "    int stepCount, double dt,\n";
+    ss << "    double* outFinalLat, double* outFinalLon, double* outChecksum)\n";
+    ss << "{\n";
+    ss << "    unsigned long localSeh = 0;\n";
+    ss << "    return RunUserTestEx(dvals, nd, ivals, ni, stepCount, dt,\n";
+    ss << "                         outFinalLat, outFinalLon, outChecksum, &localSeh);\n";
     ss << "}\n\n";
 
     // ---------- 多对象：基线 + 单线程交错 ----------
@@ -411,7 +486,7 @@ extern "C" __declspec(dllexport) int RunInterleavedMultiObjectTest(
     const double* dvals, int nd, const int* ivals, int ni,
     int objectCount, int stepCount, double dt, double tolerance,
     int schedule, unsigned int randomSeed) {
-    if (objectCount < 1 || stepCount < 1 || dt <= 0.0) return -1;
+    if (objectCount < 1 || stepCount < 1 || !std::isfinite(dt) || dt <= 0.0) return -1;
     (void)randomSeed;
 )CPP";
     ss << BuildPerObjectRandomPreamble(enabled);
@@ -419,21 +494,32 @@ extern "C" __declspec(dllexport) int RunInterleavedMultiObjectTest(
     g_results.assign(static_cast<size_t>(objectCount), ObjectResult{});
     g_maxFrameMs = 0.0;
 
+    auto setObjSeh = [](ObjectResult& r, unsigned long code) {
+        if (code != 0) {
+            r.exception = 1;
+            if (r.exceptionCode == 0) r.exceptionCode = code;
+        }
+    };
+
     for (int objectId = 0; objectId < objectCount; ++objectId) {
-        auto object = MoCreate(objectId, objectRandoms[static_cast<size_t>(objectId)]);
+        ObjectResult& res = g_results[objectId];
+        res.baseline.reserve(static_cast<size_t>(stepCount));
         unsigned long exceptionCode = 0;
-        if (!object) {
-            g_results[objectId].baselineRc = -1003;
-            g_results[objectId].detail = "创建对象失败";
+        auto object = SafeMoCreate(objectId, &objectRandoms[static_cast<size_t>(objectId)], &exceptionCode);
+        if (exceptionCode != 0 || !object) {
+            res.baselineRc = exceptionCode != 0 ? -32000 : -1003;
+            setObjSeh(res, exceptionCode);
+            if (res.detail.empty()) res.detail = "创建对象失败";
             continue;
         }
         int rc = SafeMoInit(object, objectId, &objectRandoms[static_cast<size_t>(objectId)], dt, &exceptionCode);
-        if (rc != 0) {
-            g_results[objectId].baselineRc = rc;
-            g_results[objectId].exceptionCode = exceptionCode;
-            g_results[objectId].exception = exceptionCode != 0;
-            g_results[objectId].detail = "基线初始化失败";
-            SafeMoDestroy(object, objectId, &exceptionCode);
+        if (rc != 0 || exceptionCode != 0) {
+            res.baselineRc = rc != 0 ? rc : -32000;
+            setObjSeh(res, exceptionCode);
+            if (res.detail.empty()) res.detail = "基线初始化失败";
+            unsigned long destroyCode = 0;
+            SafeMoDestroy(object, objectId, &destroyCode);
+            setObjSeh(res, destroyCode);
             continue;
         }
         for (int step = 0; step < stepCount; ++step) {
@@ -441,66 +527,74 @@ extern "C" __declspec(dllexport) int RunInterleavedMultiObjectTest(
             rc = SafeMoStep(object, objectId, step, dt,
                             &objectRandoms[static_cast<size_t>(objectId)], &lat, &lon, &exceptionCode);
             if (rc != 0 || exceptionCode != 0) {
-                g_results[objectId].baselineRc = rc;
-                g_results[objectId].exceptionCode = exceptionCode;
-                g_results[objectId].exception = exceptionCode != 0;
-                g_results[objectId].faultStep = step;
-                g_results[objectId].detail = "基线步进失败";
+                res.baselineRc = rc != 0 ? rc : -32000;
+                setObjSeh(res, exceptionCode);
+                if (res.faultStep < 0) res.faultStep = step;
+                if (res.detail.empty()) res.detail = "基线步进失败";
                 break;
             }
-            g_results[objectId].baseline.push_back({lat, lon});
+            res.baseline.push_back({lat, lon});
         }
-        SafeMoDestroy(object, objectId, &exceptionCode);
+        unsigned long destroyCode = 0;
+        SafeMoDestroy(object, objectId, &destroyCode);
+        if (destroyCode != 0) {
+            setObjSeh(res, destroyCode);
+            if (res.detail.empty()) res.detail = "基线销毁对象时发生异常";
+        }
     }
 
     std::vector<UserMoObject> objects(static_cast<size_t>(objectCount), UserMoObject{});
+    std::vector<bool> interleavedFailed(static_cast<size_t>(objectCount), false);
     for (int objectId = 0; objectId < objectCount; ++objectId) {
-        objects[objectId] = MoCreate(objectId, objectRandoms[static_cast<size_t>(objectId)]);
+        ObjectResult& res = g_results[objectId];
+        res.interleaved.reserve(static_cast<size_t>(stepCount));
         unsigned long exceptionCode = 0;
-        if (!objects[objectId]) {
-            g_results[objectId].interleavedRc = -1003;
-            g_results[objectId].detail = "交错创建对象失败";
+        objects[objectId] = SafeMoCreate(objectId, &objectRandoms[static_cast<size_t>(objectId)], &exceptionCode);
+        if (exceptionCode != 0 || !objects[objectId]) {
+            interleavedFailed[static_cast<size_t>(objectId)] = true;
+            res.interleavedRc = exceptionCode != 0 ? -32000 : -1003;
+            setObjSeh(res, exceptionCode);
+            if (res.detail.empty()) res.detail = "交错创建对象失败";
             continue;
         }
         int rc = SafeMoInit(objects[objectId], objectId,
                              &objectRandoms[static_cast<size_t>(objectId)], dt, &exceptionCode);
         if (rc != 0 || exceptionCode != 0) {
-            g_results[objectId].interleavedRc = rc;
-            g_results[objectId].exceptionCode = exceptionCode;
-            g_results[objectId].exception = exceptionCode != 0;
-            g_results[objectId].detail = "交错初始化失败";
+            interleavedFailed[static_cast<size_t>(objectId)] = true;
+            res.interleavedRc = rc != 0 ? rc : -32000;
+            setObjSeh(res, exceptionCode);
+            if (res.detail.empty()) res.detail = "交错初始化失败";
         }
     }
 
     std::vector<int> order(static_cast<size_t>(objectCount));
     std::iota(order.begin(), order.end(), 0);
+    if (schedule == 1) std::reverse(order.begin(), order.end());
     std::mt19937 random(randomSeed);
     for (int step = 0; step < stepCount; ++step) {
-        if (schedule == 1) std::reverse(order.begin(), order.end());
-        else if (schedule == 2) std::shuffle(order.begin(), order.end(), random);
-        const auto frameStart = std::chrono::high_resolution_clock::now();
+        if (schedule == 2) std::shuffle(order.begin(), order.end(), random);
+        const auto frameStart = std::chrono::steady_clock::now();
         for (int objectId : order) {
             ObjectResult& result = g_results[objectId];
-            if (result.interleavedRc != 0 || result.exception || !objects[objectId]) continue;
+            if (interleavedFailed[static_cast<size_t>(objectId)] || !objects[objectId]) continue;
             double lat = 0.0, lon = 0.0;
             unsigned long exceptionCode = 0;
             const int rc = SafeMoStep(objects[objectId], objectId, step, dt,
                                       &objectRandoms[static_cast<size_t>(objectId)],
                                       &lat, &lon, &exceptionCode);
             if (rc != 0 || exceptionCode != 0) {
-                result.interleavedRc = rc;
-                result.exceptionCode = exceptionCode;
-                result.exception = exceptionCode != 0;
-                result.faultStep = step;
-                result.detail = "交错步进失败";
+                interleavedFailed[static_cast<size_t>(objectId)] = true;
+                result.interleavedRc = rc != 0 ? rc : -32000;
+                setObjSeh(result, exceptionCode);
+                if (result.faultStep < 0) result.faultStep = step;
+                if (result.detail.empty()) result.detail = "交错步进失败";
                 continue;
             }
             result.interleaved.push_back({lat, lon});
         }
-        const auto frameEnd = std::chrono::high_resolution_clock::now();
+        const auto frameEnd = std::chrono::steady_clock::now();
         const double frameMs = std::chrono::duration<double, std::milli>(frameEnd - frameStart).count();
         if (frameMs > g_maxFrameMs) g_maxFrameMs = frameMs;
-        if (schedule == 1) std::reverse(order.begin(), order.end());
     }
 
     for (int objectId = 0; objectId < objectCount; ++objectId) {
@@ -508,20 +602,33 @@ extern "C" __declspec(dllexport) int RunInterleavedMultiObjectTest(
         unsigned long exceptionCode = 0;
         SafeMoDestroy(objects[objectId], objectId, &exceptionCode);
         if (exceptionCode != 0) {
-            g_results[objectId].exception = 1;
-            g_results[objectId].exceptionCode = exceptionCode;
-            g_results[objectId].detail = "销毁对象时发生异常";
+            setObjSeh(g_results[objectId], exceptionCode);
+            if (g_results[objectId].detail.empty())
+                g_results[objectId].detail = "销毁对象时发生异常";
         }
         const size_t count = (std::min)(g_results[objectId].baseline.size(),
                                         g_results[objectId].interleaved.size());
+        bool nonFinite = false;
         for (size_t i = 0; i < count; ++i) {
-            const double dLat = g_results[objectId].baseline[i].lat
-                              - g_results[objectId].interleaved[i].lat;
-            const double dLon = g_results[objectId].baseline[i].lon
-                              - g_results[objectId].interleaved[i].lon;
+            const double bLat = g_results[objectId].baseline[i].lat;
+            const double bLon = g_results[objectId].baseline[i].lon;
+            const double iLat = g_results[objectId].interleaved[i].lat;
+            const double iLon = g_results[objectId].interleaved[i].lon;
+            const double dLat = bLat - iLat;
+            const double dLon = bLon - iLon;
             const double deviation = std::sqrt(dLat * dLat + dLon * dLon);
+            if (!std::isfinite(bLat) || !std::isfinite(bLon)
+                || !std::isfinite(iLat) || !std::isfinite(iLon)
+                || !std::isfinite(deviation)) {
+                nonFinite = true;
+                g_results[objectId].maxDeviation = std::numeric_limits<double>::infinity();
+                break;
+            }
             if (deviation > g_results[objectId].maxDeviation)
                 g_results[objectId].maxDeviation = deviation;
+        }
+        if (nonFinite && g_results[objectId].detail.empty()) {
+            g_results[objectId].detail = "检测到非有限轨迹输出 (NaN/Inf)";
         }
         if (g_results[objectId].detail.empty()) {
             if (g_results[objectId].baseline.size() != g_results[objectId].interleaved.size())
@@ -580,9 +687,18 @@ extern "C" __declspec(dllexport) int MoPool_Prepare(
     return 0;
 }
 
-extern "C" __declspec(dllexport) void* MoPool_Create(int objectId) {
+extern "C" __declspec(dllexport) void* MoPool_CreateEx(int objectId, unsigned long* exceptionCode) {
+    if (exceptionCode) *exceptionCode = 0;
     if (objectId < 0 || objectId >= static_cast<int>(g_sessionRandoms.size())) return nullptr;
-    return MoCreate(objectId, g_sessionRandoms[static_cast<size_t>(objectId)]);
+    unsigned long localSeh = 0;
+    void* obj = SafeMoCreate(objectId, &g_sessionRandoms[static_cast<size_t>(objectId)], &localSeh);
+    if (exceptionCode) *exceptionCode = localSeh;
+    return obj;
+}
+
+extern "C" __declspec(dllexport) void* MoPool_Create(int objectId) {
+    unsigned long localSeh = 0;
+    return MoPool_CreateEx(objectId, &localSeh);
 }
 
 extern "C" __declspec(dllexport) int MoPool_Init(void* object, int objectId,
@@ -682,8 +798,14 @@ static void CopyDependencyDllsBesideHarness(const std::vector<std::string>& sear
                     log += "\n";
                     continue;
                 }
-                if (!copiedNames.insert(u8Name).second) continue;
+                std::string lowerName = u8Name;
+                std::transform(lowerName.begin(), lowerName.end(), lowerName.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (!copiedNames.insert(lowerName).second) continue;
                 const std::string dest = destDir + "\\" + u8Name;
+                if (_stricmp(full.c_str(), dest.c_str()) == 0) {
+                    continue;
+                }
                 if (!harnessDllPath.empty()
                     && _stricmp(dest.c_str(), harnessDllPath.c_str()) == 0) {
                     continue;
@@ -715,6 +837,17 @@ void UserCodeHarness::ApplyDllSearchPaths() const {
     }
 }
 
+static std::string StripTrailingSlashForQuote(std::string p) {
+    while (p.size() > 1 && (p.back() == '\\' || p.back() == '/')) {
+        if (p.size() == 3 && p[1] == ':') {
+            p.push_back('.'); // "C:\" -> "C:\." so closing quote is not escaped
+            return p;
+        }
+        p.pop_back();
+    }
+    return p;
+}
+
 bool UserCodeHarness::InvokeCl(const UserHarnessConfig& config, const std::string& srcPath,
                                const std::string& outDll, std::string& log) const {
     std::string vcvars = FindVcVars64Bat();
@@ -726,22 +859,22 @@ bool UserCodeHarness::InvokeCl(const UserHarnessConfig& config, const std::strin
     std::ostringstream cmd;
     cmd << "cmd.exe /C \"call \"" << vcvars << "\" >nul && ";
     cmd << "cl.exe /nologo /LD /EHa /std:c++14 /O2 /utf-8 /DNOMINMAX ";
-    cmd << "/Fe\"" << outDll << "\" ";
+    cmd << "/Fe\"" << StripTrailingSlashForQuote(outDll) << "\" ";
     for (const auto& inc : config.includeDirs) {
-        cmd << "/I\"" << inc << "\" ";
+        cmd << "/I\"" << StripTrailingSlashForQuote(inc) << "\" ";
     }
     for (const auto& h : config.headerPaths) {
         size_t pos = h.find_last_of("/\\");
         if (pos != std::string::npos) {
-            cmd << "/I\"" << h.substr(0, pos) << "\" ";
+            cmd << "/I\"" << StripTrailingSlashForQuote(h.substr(0, pos)) << "\" ";
         }
     }
-    cmd << "\"" << srcPath << "\" /link ";
+    cmd << "\"" << StripTrailingSlashForQuote(srcPath) << "\" /link ";
     for (const auto& lp : config.libPaths) {
-        cmd << "/LIBPATH:\"" << lp << "\" ";
+        cmd << "/LIBPATH:\"" << StripTrailingSlashForQuote(lp) << "\" ";
     }
     for (const auto& lib : config.linkLibs) {
-        cmd << "\"" << lib << "\" ";
+        cmd << "\"" << StripTrailingSlashForQuote(lib) << "\" ";
     }
     cmd << "\"";
 
@@ -749,12 +882,27 @@ bool UserCodeHarness::InvokeCl(const UserHarnessConfig& config, const std::strin
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
     HANDLE hRead = NULL, hWrite = NULL;
-    CreatePipe(&hRead, &hWrite, &sa, 0);
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) {
+        log += "ERROR: CreatePipe 失败，GetLastError=" + std::to_string(GetLastError()) + "\n";
+        return false;
+    }
     SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+    HANDLE hNullIn = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+    // Attach spawned cmd.exe + cl.exe/link.exe tree to a Job Object so timeout kills child tools too.
+    HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
+    if (hJob) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+    }
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = (hNullIn != INVALID_HANDLE_VALUE) ? hNullIn : nullptr;
     si.hStdOutput = hWrite;
     si.hStdError = hWrite;
     PROCESS_INFORMATION pi{};
@@ -764,63 +912,71 @@ bool UserCodeHarness::InvokeCl(const UserHarnessConfig& config, const std::strin
     std::wstring wCmd = Utf8ToWide(mutableCmd);
     std::wstring wDir = config.workDir.empty() ? std::wstring() : Utf8ToWide(config.workDir);
     BOOL ok = CreateProcessW(nullptr, wCmd.empty() ? nullptr : &wCmd[0], nullptr, nullptr, TRUE,
-                             CREATE_NO_WINDOW, nullptr,
+                             CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr,
                              wDir.empty() ? nullptr : wDir.c_str(),
                              &si, &pi);
     CloseHandle(hWrite);
+    if (hNullIn != INVALID_HANDLE_VALUE) CloseHandle(hNullIn);
     if (!ok) {
         log += "ERROR: CreateProcess 失败，GetLastError=" + std::to_string(GetLastError()) + "\n";
+        if (hJob) CloseHandle(hJob);
         CloseHandle(hRead);
         return false;
     }
+    if (hJob) {
+        AssignProcessToJobObject(hJob, pi.hProcess);
+    }
+    ResumeThread(pi.hThread);
 
     // 编译期间必须保持事件循环运转，否则等候弹框的进度动画会整段停住（绿条不动）。
-    // 因此用 PeekNamedPipe 轮询编译器输出，等待时处理 Qt 事件。
+    // 用 steady_clock 计时，避免连续输出绕过 120s 超时；攒完原始字节后统一按行解码避免截断中文。
+    std::string rawOutput;
     char buf[1024];
     const DWORD waitSliceMs = 60;
-    DWORD waitedMs = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+    bool timedOut = false;
     for (;;) {
         DWORD available = 0;
         if (!PeekNamedPipe(hRead, nullptr, 0, nullptr, &available, nullptr))
             break;  // 写端已关闭，输出结束
         if (available > 0) {
-            const DWORD want = available < sizeof(buf) - 1
-                ? available : static_cast<DWORD>(sizeof(buf) - 1);
+            const DWORD want = available < sizeof(buf) ? available : static_cast<DWORD>(sizeof(buf));
             DWORD rd = 0;
             if (!ReadFile(hRead, buf, want, &rd, nullptr) || rd == 0) break;
-            buf[rd] = 0;
-            log += qToUtf8(qDecodeLog(std::string(buf, static_cast<size_t>(rd))));
-            continue;
-        }
-        if (WaitForSingleObject(pi.hProcess, waitSliceMs) == WAIT_OBJECT_0) {
-            // 进程已退出：把管道中剩余输出读完
+            rawOutput.append(buf, static_cast<size_t>(rd));
+        } else if (WaitForSingleObject(pi.hProcess, waitSliceMs) == WAIT_OBJECT_0) {
             while (PeekNamedPipe(hRead, nullptr, 0, nullptr, &available, nullptr)
                    && available > 0) {
-                const DWORD rest = available < sizeof(buf) - 1
-                    ? available : static_cast<DWORD>(sizeof(buf) - 1);
+                const DWORD rest = available < sizeof(buf) ? available : static_cast<DWORD>(sizeof(buf));
                 DWORD rd = 0;
                 if (!ReadFile(hRead, buf, rest, &rd, nullptr) || rd == 0) break;
-                buf[rd] = 0;
-                log += qToUtf8(qDecodeLog(std::string(buf, static_cast<size_t>(rd))));
+                rawOutput.append(buf, static_cast<size_t>(rd));
             }
             break;
         }
-        waitedMs += waitSliceMs;
-        if (waitedMs >= 120000) {
-            log += "ERROR: cl.exe 编译超时（120 秒）\n";
+        if (std::chrono::steady_clock::now() >= deadline) {
+            timedOut = true;
+            if (hJob) {
+                TerminateJobObject(hJob, 1);
+            }
             TerminateProcess(pi.hProcess, 1);
             break;
         }
         QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+    }
+    log += qToUtf8(qDecodeLog(rawOutput));
+    if (timedOut) {
+        log += "ERROR: cl.exe 编译超时（120 秒）\n";
     }
     WaitForSingleObject(pi.hProcess, 5000);
     DWORD exitCode = 1;
     GetExitCodeProcess(pi.hProcess, &exitCode);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
+    if (hJob) CloseHandle(hJob);
     CloseHandle(hRead);
 
-    if (exitCode != 0) {
+    if (timedOut || exitCode != 0) {
         log += "ERROR: cl.exe 退出码 " + std::to_string(exitCode) + "\n";
         // 被测模型若在 DETACH 阶段死循环，其 DLL 无法卸载（仍被本进程占用），
         // 链接器会报 LNK1104；这里给出可操作的提示，避免用户无从下手。
@@ -897,6 +1053,7 @@ CompileResult UserCodeHarness::Compile(const UserHarnessConfig& config) {
     }
 
     m_enabledVars.clear();
+    std::set<std::string> seenVarNames;
     for (const auto& v : config.randomVars) {
         if (!v.enabled || v.name.empty()) continue;
         // validate identifier
@@ -908,28 +1065,17 @@ CompileResult UserCodeHarness::Compile(const UserHarnessConfig& config) {
             result.log += "ERROR: 非法变量名: " + v.name + "\n";
             return result;
         }
+        if (!seenVarNames.insert(v.name).second) {
+            result.log += "ERROR: 存在重复的随机变量名: " + v.name + "\n";
+            return result;
+        }
         m_enabledVars.push_back(v);
     }
     SetStepParams(config.stepCount, config.stepDt);
 
-    m_dllSearchDirs.clear();
-    std::set<std::string> seen;
-    auto addDir = [&](const std::string& d) {
-        if (d.empty() || !seen.insert(d).second) return;
-        m_dllSearchDirs.push_back(d);
-    };
-    for (const auto& d : config.libPaths) addDir(d);
-    for (const auto& d : config.includeDirs) addDir(d);
-    for (const auto& lib : config.linkLibs) {
-        size_t pos = lib.find_last_of("/\\");
-        if (pos != std::string::npos) addDir(lib.substr(0, pos));
-    }
-
     std::string work = config.workDir;
     if (work.empty()) {
-        char tmp[MAX_PATH];
-        GetTempPathA(MAX_PATH, tmp);
-        work = std::string(tmp) + "ModelPrecheck_Harness";
+        work = qToUtf8(QDir::toNativeSeparators(QDir::tempPath())) + "\\ModelPrecheck_Harness";
     }
     work = qToUtf8(QDir::toNativeSeparators(QFileInfo(qUtf8(work)).absoluteFilePath()));
     if (!EnsureDirTreeUtf8(work)) {
@@ -959,7 +1105,25 @@ CompileResult UserCodeHarness::Compile(const UserHarnessConfig& config) {
     makeAbsolute(cfg.headerPaths);
     makeAbsolute(cfg.includeDirs);
     makeAbsolute(cfg.libPaths);
-    makeAbsolute(cfg.linkLibs);
+    for (auto& lib : cfg.linkLibs) {
+        const bool hasSlash = lib.find('/') != std::string::npos || lib.find('\\') != std::string::npos;
+        if (hasSlash || QFileInfo::exists(qUtf8(lib))) {
+            lib = qToUtf8(QDir::toNativeSeparators(QFileInfo(qUtf8(lib)).absoluteFilePath()));
+        }
+    }
+
+    m_dllSearchDirs.clear();
+    std::set<std::string> seen;
+    auto addDir = [&](const std::string& d) {
+        if (d.empty() || !seen.insert(d).second) return;
+        m_dllSearchDirs.push_back(d);
+    };
+    for (const auto& d : cfg.libPaths) addDir(d);
+    for (const auto& d : cfg.includeDirs) addDir(d);
+    for (const auto& lib : cfg.linkLibs) {
+        size_t pos = lib.find_last_of("/\\");
+        if (pos != std::string::npos) addDir(lib.substr(0, pos));
+    }
 
     std::string src = GenerateSource(cfg, m_enabledVars);
     {
@@ -994,6 +1158,9 @@ CompileResult UserCodeHarness::Compile(const UserHarnessConfig& config) {
 
 bool UserCodeHarness::LoadCompiledDll(const std::string& dllPath, std::string& err) {
     Unload();
+    struct DllDirGuard {
+        ~DllDirGuard() { SetDllDirectoryW(nullptr); }
+    } dllDirGuard;
     ApplyDllSearchPaths();
 
     std::string loadError;
@@ -1004,7 +1171,8 @@ bool UserCodeHarness::LoadCompiledDll(const std::string& dllPath, std::string& e
         return false;
     }
     m_pfnRun = reinterpret_cast<FnRunUserTest>(GetProcAddress(m_hModule, "RunUserTest"));
-    if (!m_pfnRun) {
+    m_pfnRunEx = reinterpret_cast<FnRunUserTestEx>(GetProcAddress(m_hModule, "RunUserTestEx"));
+    if (!m_pfnRun && !m_pfnRunEx) {
         err = "GetProcAddress(RunUserTest) 失败\n";
         Unload();
         return false;
@@ -1020,11 +1188,11 @@ void UserCodeHarness::Unload() {
     // 不调用 FreeLibrary：被测模块的 DETACH 可能死循环并永久占用装载锁（详见 LoadPrivateModuleCopy 注释）。
     m_hModule = NULL;
     m_pfnRun = nullptr;
+    m_pfnRunEx = nullptr;
     m_pfnSetTraj = nullptr;
     m_pfnGetTrajCount = nullptr;
     m_pfnGetTrajPoint = nullptr;
     m_dllPath.clear();
-    SetDllDirectoryW(nullptr);
 }
 
 void UserCodeHarness::SetEnabledRandomVars(const std::vector<RandomVarDef>& vars) {
@@ -1041,15 +1209,18 @@ RandomValueBlob UserCodeHarness::Sample(uint32_t seed) const {
     std::ostringstream sum;
     for (const auto& v : m_enabledVars) {
         if (v.type == RandomVarType::Int) {
-            int lo = static_cast<int>(std::floor(v.minValue));
-            int hi = static_cast<int>(std::floor(v.maxValue));
-            if (hi < lo) std::swap(hi, lo);
-            std::uniform_int_distribution<int> dist(lo, hi);
+            double loD = std::isfinite(v.minValue) ? std::floor(v.minValue) : 0.0;
+            double hiD = std::isfinite(v.maxValue) ? std::floor(v.maxValue) : 0.0;
+            if (hiD < loD) std::swap(hiD, loD);
+            loD = (std::max)(static_cast<double>(INT_MIN), (std::min)(loD, static_cast<double>(INT_MAX)));
+            hiD = (std::max)(static_cast<double>(INT_MIN), (std::min)(hiD, static_cast<double>(INT_MAX)));
+            std::uniform_int_distribution<int> dist(static_cast<int>(loD), static_cast<int>(hiD));
             int x = dist(rng);
             blob.ints.push_back(x);
             sum << v.name << "=" << x << " ";
         } else {
-            double lo = v.minValue, hi = v.maxValue;
+            double lo = std::isfinite(v.minValue) ? v.minValue : 0.0;
+            double hi = std::isfinite(v.maxValue) ? v.maxValue : 1.0;
             if (hi < lo) std::swap(hi, lo);
             std::uniform_real_distribution<double> dist(lo, hi);
             double x = dist(rng);
@@ -1063,6 +1234,8 @@ RandomValueBlob UserCodeHarness::Sample(uint32_t seed) const {
 
 typedef int (*FnRunUserTestRaw)(const double*, int, const int*, int, int, double,
                                 double*, double*, double*);
+typedef int (*FnRunUserTestExRaw)(const double*, int, const int*, int, int, double,
+                                  double*, double*, double*, unsigned long*);
 
 static int InvokeRunUserTestRaw(FnRunUserTestRaw fn, const double* d, int nd, const int* iv, int ni,
                                 int stepCount, double dt,
@@ -1084,9 +1257,63 @@ static int InvokeRunUserTestRaw(FnRunUserTestRaw fn, const double* d, int nd, co
     }
 }
 
+static int InvokeRunUserTestExRaw(FnRunUserTestExRaw fn, const double* d, int nd, const int* iv, int ni,
+                                  int stepCount, double dt,
+                                  double* outLat, double* outLon, double* outChecksum,
+                                  unsigned long* outInnerSeh, DWORD* outExc) {
+    if (!fn) {
+        if (outExc) *outExc = static_cast<DWORD>(-1);
+        return 0;
+    }
+    __try {
+        if (outExc) *outExc = 0;
+        if (outInnerSeh) *outInnerSeh = 0;
+        return fn(d, nd, iv, ni, stepCount, dt, outLat, outLon, outChecksum, outInnerSeh);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        DWORD c = GetExceptionCode();
+        if (c == EXCEPTION_STACK_OVERFLOW) _resetstkoflw();
+        if (outExc) *outExc = c;
+        return 0;
+    }
+}
+
+static bool SafeSetTraj(void (*fn)(int), int on) {
+    __try {
+        fn(on);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        DWORD c = GetExceptionCode();
+        if (c == EXCEPTION_STACK_OVERFLOW) _resetstkoflw();
+        return false;
+    }
+}
+
+static bool SafeGetTrajCount(int (*fn)(), int* outCount) {
+    __try {
+        *outCount = fn();
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        DWORD c = GetExceptionCode();
+        if (c == EXCEPTION_STACK_OVERFLOW) _resetstkoflw();
+        *outCount = 0;
+        return false;
+    }
+}
+
+static bool SafeGetTrajPoint(int (*fn)(int, double*, double*), int idx, double* lat, double* lon) {
+    __try {
+        return fn(idx, lat, lon) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        DWORD c = GetExceptionCode();
+        if (c == EXCEPTION_STACK_OVERFLOW) _resetstkoflw();
+        return false;
+    }
+}
+
 void UserCodeHarness::SetStepParams(int stepCount, double stepDt) {
     m_stepCount = stepCount > 0 ? stepCount : 1;
-    m_stepDt = stepDt > 0.0 ? stepDt : 0.02;
+    m_stepDt = (std::isfinite(stepDt) && stepDt > 0.0) ? stepDt : 0.02;
 }
 
 bool UserCodeHarness::RunOnce(const RandomValueBlob& values,
@@ -1096,26 +1323,41 @@ bool UserCodeHarness::RunOnce(const RandomValueBlob& values,
                              double* outFinalLat,
                              double* outFinalLon,
                              double* outChecksum) const {
-    if (!m_pfnRun) {
+    if (!m_pfnRun && !m_pfnRunEx) {
         err = "Harness DLL 未加载";
         return false;
     }
     DWORD exc = 0;
-    int ret = InvokeRunUserTestRaw(
-        reinterpret_cast<FnRunUserTestRaw>(m_pfnRun),
-        values.doubles.empty() ? nullptr : values.doubles.data(),
-        static_cast<int>(values.doubles.size()),
-        values.ints.empty() ? nullptr : values.ints.data(),
-        static_cast<int>(values.ints.size()),
-        m_stepCount, m_stepDt,
-        outFinalLat, outFinalLon, outChecksum,
-        &exc);
+    unsigned long innerSeh = 0;
+    int ret = 0;
+    if (m_pfnRunEx) {
+        ret = InvokeRunUserTestExRaw(
+            reinterpret_cast<FnRunUserTestExRaw>(m_pfnRunEx),
+            values.doubles.empty() ? nullptr : values.doubles.data(),
+            static_cast<int>(values.doubles.size()),
+            values.ints.empty() ? nullptr : values.ints.data(),
+            static_cast<int>(values.ints.size()),
+            m_stepCount, m_stepDt,
+            outFinalLat, outFinalLon, outChecksum,
+            &innerSeh, &exc);
+    } else {
+        ret = InvokeRunUserTestRaw(
+            reinterpret_cast<FnRunUserTestRaw>(m_pfnRun),
+            values.doubles.empty() ? nullptr : values.doubles.data(),
+            static_cast<int>(values.doubles.size()),
+            values.ints.empty() ? nullptr : values.ints.data(),
+            static_cast<int>(values.ints.size()),
+            m_stepCount, m_stepDt,
+            outFinalLat, outFinalLon, outChecksum,
+            &exc);
+    }
 
-    if (exc != 0) {
+    const unsigned long effectiveSeh = (exc != 0) ? static_cast<unsigned long>(exc) : innerSeh;
+    if (effectiveSeh != 0) {
         if (outSeh) *outSeh = true;
-        std::ostringstream oss;
-        oss << "SEH 异常 0x" << std::hex << exc;
-        err = oss.str();
+        char hexBuf[32];
+        std::snprintf(hexBuf, sizeof(hexBuf), "0x%08lX", effectiveSeh);
+        err = std::string("SEH 异常 ") + hexBuf;
         return false;
     }
     if (outSeh) *outSeh = false;
@@ -1125,19 +1367,18 @@ bool UserCodeHarness::RunOnce(const RandomValueBlob& values,
 
 bool UserCodeHarness::SetTrajectoryCapture(bool enabled) const {
     if (!m_pfnSetTraj) return false;
-    m_pfnSetTraj(enabled ? 1 : 0);
-    return true;
+    return SafeSetTraj(m_pfnSetTraj, enabled ? 1 : 0);
 }
 
 bool UserCodeHarness::FetchTrajectory(std::vector<TrajectorySample>& out) const {
     out.clear();
     if (!m_pfnGetTrajCount || !m_pfnGetTrajPoint) return false;
-    const int n = m_pfnGetTrajCount();
-    if (n <= 0) return true;
+    int n = 0;
+    if (!SafeGetTrajCount(m_pfnGetTrajCount, &n) || n <= 0) return true;
     out.reserve(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {
         TrajectorySample s;
-        if (!m_pfnGetTrajPoint(i, &s.lat, &s.lon)) continue;
+        if (!SafeGetTrajPoint(m_pfnGetTrajPoint, i, &s.lat, &s.lon)) continue;
         out.push_back(s);
     }
     return true;

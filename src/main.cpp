@@ -16,7 +16,6 @@
 #include "core/PerfProfiler.h"
 #include "qml/QmlAppController.h"
 #include "utils/SehHelper.h"
-#include "utils/QtCompat.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -26,7 +25,7 @@
 
 namespace {
 
-// 搴旂敤鍥炬爣锛氶潚缁垮渾瑙掑簳 + 鐧借壊鐩剧墝涓庡鍕撅紝涓庣晫闈富棰樹繚鎸佷竴鑷淬€?
+// 应用图标：青绿圆角底 + 白色盾牌与对勾，与界面主题保持一致。
 QIcon BuildAppIcon() {
     QIcon icon;
     for (int size : { 16, 24, 32, 48, 64, 128, 256 }) {
@@ -66,21 +65,17 @@ QIcon BuildAppIcon() {
     return icon;
 }
 
-// 针对不同 Qt 版本的高分屏（High-DPI）跨机器缩放策略：
-// 1. Qt 5.14+：原生支持 HighDpiScaleFactorRoundingPolicy::PassThrough，
-//    完全由操作系统与 Qt 引擎无损浮点缩放。
-// 2. Qt 5.11：使用 Qt 官方标准的 AA_EnableHighDpiScaling 与 AA_UseHighDpiPixmaps。
-//    严禁在 Qt 5.11 下人为设置非整数 QT_SCALE_FACTOR（如 0.75），否则 Qt 5.11 的
-//    文本排版引擎（QTextDocument / TextArea）会出现严重的字形错位、重影与行重叠 Bug。
+// Qt 5.14 高分屏（High-DPI）缩放策略：使用 PassThrough 无损浮点缩放。
 
 } // namespace
 
 int main(int argc, char* argv[]) {
-    QT_INIT_HIGH_DPI_ROUNDING();
+    QGuiApplication::setHighDpiScaleFactorRoundingPolicy(
+        Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
     QCoreApplication::setAttribute(Qt::AA_EnableHighDpiScaling);
     QCoreApplication::setAttribute(Qt::AA_UseHighDpiPixmaps);
 
-    QQuickStyle::setStyle(QT_DEFAULT_QUICK_STYLE);
+    QQuickStyle::setStyle(QStringLiteral("Default"));
 
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("model-precheck"));

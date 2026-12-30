@@ -1,6 +1,8 @@
 #include "SingleThreadMultiObjectTester.h"
 #include "MultiObjectHarness.h"
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <sstream>
 
 MultiObjectTestReport SingleThreadMultiObjectTester::Run(
@@ -35,8 +37,10 @@ MultiObjectTestReport SingleThreadMultiObjectTester::Run(
     }
 
     for (const auto& object : report.objectResults) {
-        report.maxPositionDeviation =
-            (std::max)(report.maxPositionDeviation, object.maxPositionDeviation);
+        if (!std::isfinite(object.maxPositionDeviation)
+            || object.maxPositionDeviation > report.maxPositionDeviation) {
+            report.maxPositionDeviation = object.maxPositionDeviation;
+        }
         const bool complete =
             static_cast<int>(object.baselineTrajectory.size()) == config.stepCount
             && static_cast<int>(object.interleavedTrajectory.size()) == config.stepCount;
@@ -45,7 +49,8 @@ MultiObjectTestReport SingleThreadMultiObjectTester::Run(
             || object.interleavedReturnCode != 0
             || !complete;
         if (object.exceptionOccurred) ++report.exceptionCount;
-        if (!failed && object.maxPositionDeviation <= config.tolerance) {
+        if (!failed && std::isfinite(object.maxPositionDeviation)
+            && object.maxPositionDeviation <= config.tolerance) {
             ++report.completedObjects;
         } else if (!failed) {
             ++report.interferenceCount;

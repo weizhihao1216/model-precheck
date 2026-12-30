@@ -7,6 +7,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSaveFile>
+#include <cmath>
 
 namespace {
 
@@ -59,17 +61,21 @@ SessionModelSnapshot modelFromJson(const QJsonObject& o) {
     SessionModelSnapshot model;
     model.name = o.value(QStringLiteral("name")).toString();
     model.packageDir = o.value(QStringLiteral("packageDir")).toString();
-    for (const auto& v : o.value(QStringLiteral("headerPaths")).toArray())
-        model.headerPaths.append(v.toString());
+    for (const auto& v : o.value(QStringLiteral("headerPaths")).toArray()) {
+        if (v.isString()) model.headerPaths.append(v.toString());
+    }
     model.userMainBody = o.value(QStringLiteral("userMainBody")).toString();
-    for (const auto& v : o.value(QStringLiteral("randomVars")).toArray())
-        model.randomVars.push_back(randomVarFromJson(v.toObject()));
-    model.instanceCount = o.value(QStringLiteral("instanceCount")).toInt(1);
-    model.multiObjectCount = o.value(QStringLiteral("multiObjectCount")).toInt(3);
-    model.multiObjectSteps = o.value(QStringLiteral("multiObjectSteps")).toInt(100);
-    model.multiObjectDt = o.value(QStringLiteral("multiObjectDt")).toDouble(0.02);
-    model.multiObjectTolerance = o.value(QStringLiteral("multiObjectTolerance")).toDouble(1e-8);
-    model.multiObjectSchedule = o.value(QStringLiteral("multiObjectSchedule")).toInt(0);
+    for (const auto& v : o.value(QStringLiteral("randomVars")).toArray()) {
+        if (v.isObject()) model.randomVars.push_back(randomVarFromJson(v.toObject()));
+    }
+    model.instanceCount = qBound(1, o.value(QStringLiteral("instanceCount")).toInt(1), 256);
+    model.multiObjectCount = qBound(2, o.value(QStringLiteral("multiObjectCount")).toInt(3), 256);
+    model.multiObjectSteps = qBound(1, o.value(QStringLiteral("multiObjectSteps")).toInt(100), 1000000);
+    const double rawDt = o.value(QStringLiteral("multiObjectDt")).toDouble(0.02);
+    model.multiObjectDt = (std::isfinite(rawDt) && rawDt > 0.0) ? rawDt : 0.02;
+    const double rawTol = o.value(QStringLiteral("multiObjectTolerance")).toDouble(kDefaultMultiObjectTolerance);
+    model.multiObjectTolerance = (std::isfinite(rawTol) && rawTol > 0.0) ? rawTol : kDefaultMultiObjectTolerance;
+    model.multiObjectSchedule = qBound(0, o.value(QStringLiteral("multiObjectSchedule")).toInt(0), 2);
     model.status = o.value(QStringLiteral("status")).toString(QString::fromUtf8("未编译"));
     model.lastUserHarnessDll = o.value(QStringLiteral("lastUserHarnessDll")).toString();
     return model;
@@ -80,13 +86,13 @@ SessionModelSnapshot modelFromJson(const QJsonObject& o) {
 QString SessionStore::DefaultPath() {
     const QString dir = QDir(QCoreApplication::applicationDirPath())
         .filePath(QStringLiteral("session"));
-    QDir().mkpath(dir);
     return QDir(dir).filePath(QStringLiteral("last_session.json"));
 }
 
 bool SessionStore::Exists(const QString& path) {
     const QString p = path.isEmpty() ? DefaultPath() : path;
-    return QFileInfo::exists(p) && QFileInfo(p).isFile() && QFileInfo(p).size() > 2;
+    const QFileInfo fi(p);
+    return fi.exists() && fi.isFile() && fi.size() > 2;
 }
 
 bool SessionStore::Save(const SessionSnapshot& snapshot, QString* error, const QString& path) {
@@ -116,12 +122,21 @@ bool SessionStore::Save(const SessionSnapshot& snapshot, QString* error, const Q
         if (error) *error = QString::fromUtf8("无法创建会话目录");
         return false;
     }
-    QFile file(p);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        if (error) *error = QString::fromUtf8("无法写入会话文件: %1").arg(p);
+    QSaveFile file(p);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        if (error) *error = QString::fromUtf8("无法写入会话文件: %1 (%2)").arg(p, file.errorString());
         return false;
     }
-    file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    if (file.write(payload) != payload.size()) {
+        file.cancelWriting();
+        if (error) *error = QString::fromUtf8("写入会话文件失败: %1 (%2)").arg(p, file.errorString());
+        return false;
+    }
+    if (!file.commit()) {
+        if (error) *error = QString::fromUtf8("提交会话文件失败: %1 (%2)").arg(p, file.errorString());
+        return false;
+    }
     return true;
 }
 
@@ -135,7 +150,7 @@ bool SessionStore::Load(SessionSnapshot& snapshot, QString* error, const QString
     QJsonParseError parseError;
     const QJsonDocument doc = QJsonDocument::fromJson(file.readAll(), &parseError);
     if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
-        if (error) *error = QString::fromUtf8("会话文件 JSON 无效");
+        if (error) *error = QString::fromUtf8("会话文件 JSON 无效: %1").arg(parseError.errorString());
         return false;
     }
     const QJsonObject root = doc.object();
@@ -143,16 +158,19 @@ bool SessionStore::Load(SessionSnapshot& snapshot, QString* error, const QString
     snapshot.version = root.value(QStringLiteral("version")).toInt(1);
     snapshot.savedAt = QDateTime::fromString(
         root.value(QStringLiteral("savedAt")).toString(), Qt::ISODate);
-    snapshot.currentModelIndex = root.value(QStringLiteral("currentModelIndex")).toInt(-1);
     snapshot.navigationRow = root.value(QStringLiteral("navigationRow")).toInt(-1);
-    snapshot.perfSteps = root.value(QStringLiteral("perfSteps")).toInt(10000);
-    snapshot.perfHz = root.value(QStringLiteral("perfHz")).toDouble(50.0);
-    snapshot.perfMemCapMB = root.value(QStringLiteral("perfMemCapMB")).toInt(256);
-    snapshot.threadCount = root.value(QStringLiteral("threadCount")).toInt(4);
+    snapshot.perfSteps = qBound(1, root.value(QStringLiteral("perfSteps")).toInt(10000), 1000000);
+    const double rawHz = root.value(QStringLiteral("perfHz")).toDouble(50.0);
+    snapshot.perfHz = (std::isfinite(rawHz) && rawHz > 0.0) ? rawHz : 50.0;
+    snapshot.perfMemCapMB = qMax(0, root.value(QStringLiteral("perfMemCapMB")).toInt(256));
+    snapshot.threadCount = qBound(1, root.value(QStringLiteral("threadCount")).toInt(4), 256);
     snapshot.windowGeometry = QByteArray::fromBase64(
         root.value(QStringLiteral("windowGeometry")).toString().toLatin1());
-    for (const auto& v : root.value(QStringLiteral("models")).toArray())
-        snapshot.models.push_back(modelFromJson(v.toObject()));
+    for (const auto& v : root.value(QStringLiteral("models")).toArray()) {
+        if (v.isObject()) snapshot.models.push_back(modelFromJson(v.toObject()));
+    }
+    const int rawModelIdx = root.value(QStringLiteral("currentModelIndex")).toInt(-1);
+    snapshot.currentModelIndex = qBound(-1, rawModelIdx, static_cast<int>(snapshot.models.size()) - 1);
     return true;
 }
 

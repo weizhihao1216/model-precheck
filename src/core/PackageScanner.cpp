@@ -3,6 +3,8 @@
 #include <QDir>
 #include <QDirIterator>
 #include <QFileInfo>
+#include <algorithm>
+#include <set>
 
 namespace {
 
@@ -18,23 +20,32 @@ void collectFilesRecursive(const QString& rootDir,
                     QDir::Files | QDir::NoSymLinks,
                     QDirIterator::Subdirectories);
     while (it.hasNext()) {
-        const QString full = QFileInfo(it.next()).absoluteFilePath();
-        if (full.contains(QStringLiteral("__run"))) continue;
-        out.push_back(full);
+        const QFileInfo fi(it.next());
+        if (fi.fileName().contains(QStringLiteral("__run"))) continue;
+        out.push_back(fi.absoluteFilePath());
     }
+    std::sort(out.begin(), out.end());
 }
 
-bool isDebugFile(const QString& filePath) {
-    const QString lowerPath = filePath.toLower();
-    const QFileInfo info(filePath);
-    const QString name = info.completeBaseName().toLower();
-
-    if (lowerPath.contains("/debug/") || lowerPath.contains("\\debug\\")
-        || lowerPath.contains("/x64/debug/") || lowerPath.contains("\\x64\\debug\\")) {
+bool isDebugFile(const QString& filePath,
+                 const QString& categoryRootDir,
+                 const std::set<QString>& siblingStems) {
+    const QString relLower = QDir(categoryRootDir).relativeFilePath(filePath).toLower();
+    if (relLower.startsWith(QStringLiteral("debug/"))
+        || relLower.contains(QStringLiteral("/debug/"))
+        || relLower.contains(QStringLiteral("\\debug\\"))) {
         return true;
     }
-    if (name.endsWith("d") || name.endsWith("_d")
-        || name.endsWith("_debug") || name.endsWith("-d")) {
+    const QString name = QFileInfo(filePath).completeBaseName().toLower();
+    if (name.endsWith(QStringLiteral("_d"))
+        || name.endsWith(QStringLiteral("-d"))
+        || name.endsWith(QStringLiteral("_debug"))
+        || name.endsWith(QStringLiteral("-debug"))) {
+        return true;
+    }
+    // Only treat a bare trailing 'd' as Debug when the non-'d' Release sibling exists
+    if (name.size() > 1 && name.endsWith(QLatin1Char('d'))
+        && siblingStems.count(name.left(name.size() - 1)) > 0) {
         return true;
     }
     return false;
@@ -126,10 +137,14 @@ ModelPackageFiles PackageScanner::ScanPackageDirectory(const std::string& packag
         }
     }
 
+    std::set<QString> dllStems;
+    for (const auto& dll : allDlls) {
+        dllStems.insert(QFileInfo(dll).completeBaseName().toLower());
+    }
     for (const auto& dll : allDlls) {
         const std::string sDll = qToUtf8(QDir::toNativeSeparators(dll));
         result.allDllFiles.push_back(sDll);
-        if (isDebugFile(dll)) {
+        if (isDebugFile(dll, modelsDir, dllStems)) {
             result.debugDllFiles.push_back(sDll);
         } else {
             result.releaseDllFiles.push_back(sDll);
@@ -146,10 +161,14 @@ ModelPackageFiles PackageScanner::ScanPackageDirectory(const std::string& packag
         }
     }
 
+    std::set<QString> libStems;
+    for (const auto& lib : allLibs) {
+        libStems.insert(QFileInfo(lib).completeBaseName().toLower());
+    }
     for (const auto& lib : allLibs) {
         const std::string sLib = qToUtf8(QDir::toNativeSeparators(lib));
         result.allLibFiles.push_back(sLib);
-        if (isDebugFile(lib)) {
+        if (isDebugFile(lib, libDir, libStems)) {
             result.debugLibFiles.push_back(sLib);
         } else {
             result.releaseLibFiles.push_back(sLib);

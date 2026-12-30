@@ -74,19 +74,21 @@ TrajectoryVerificationReport FunctionalVerifier::VerifyTrajectory(const std::vec
             }
         }
         if (pt.alt < -1000.0 || pt.alt > 1000000.0) {
-            report.outOfBoundsCount++;
-            if (report.outOfBoundsCount <= 3) {
+            if (report.warnings.size() < 3) {
                 report.warnings.push_back("WARNING: Altitude extreme value: " + std::to_string(pt.alt) + " m");
             }
         }
 
-        // Track attitude angle statistics
-        maxAngleAbs = (std::max)({ maxAngleAbs, std::abs(pt.pitch), std::abs(pt.roll), std::abs(pt.yaw) });
-        if (i == 0) {
+        // Track attitude angle statistics (ignore non-finite samples)
+        const bool anglesFinite = std::isfinite(pt.pitch) && std::isfinite(pt.roll) && std::isfinite(pt.yaw);
+        if (anglesFinite) {
+            maxAngleAbs = (std::max)({ maxAngleAbs, std::abs(pt.pitch), std::abs(pt.roll), std::abs(pt.yaw) });
+        }
+        if (i == 0 && anglesFinite) {
             minPitch = maxPitch = pt.pitch;
             minRoll = maxRoll = pt.roll;
             minYaw = maxYaw = pt.yaw;
-        } else {
+        } else if (anglesFinite) {
             minPitch = (std::min)(minPitch, pt.pitch);
             maxPitch = (std::max)(maxPitch, pt.pitch);
             minRoll = (std::min)(minRoll, pt.roll);
@@ -94,10 +96,15 @@ TrajectoryVerificationReport FunctionalVerifier::VerifyTrajectory(const std::vec
             minYaw = (std::min)(minYaw, pt.yaw);
             maxYaw = (std::max)(maxYaw, pt.yaw);
 
-            const double dYaw = std::abs(pt.yaw - history[i - 1].yaw);
-            // 弧度制偏航角在 ±π 附近突变环绕特征 (跳变幅度约为 2π，且前后绝对值均 <= 3.2)
-            if (dYaw > 5.0 && dYaw < 6.4 && std::abs(pt.yaw) <= 3.2 && std::abs(history[i - 1].yaw) <= 3.2) {
-                hasYawWrap = true;
+            if (std::isfinite(history[i - 1].yaw)) {
+                const double dYaw = std::abs(pt.yaw - history[i - 1].yaw);
+                // 弧度制偏航角在 ±π 或 [0, 2π] 附近突变环绕特征 (跳变幅度约为 2π)
+                const bool wrapSignedPi = (std::abs(pt.yaw) <= 3.2 && std::abs(history[i - 1].yaw) <= 3.2);
+                const bool wrapZeroTwoPi = (pt.yaw >= -0.1 && pt.yaw <= 6.4
+                                            && history[i - 1].yaw >= -0.1 && history[i - 1].yaw <= 6.4);
+                if (dYaw > 5.0 && dYaw < 6.4 && (wrapSignedPi || wrapZeroTwoPi)) {
+                    hasYawWrap = true;
+                }
             }
         }
 
@@ -106,9 +113,12 @@ TrajectoryVerificationReport FunctionalVerifier::VerifyTrajectory(const std::vec
             const auto& prevPt = history[i - 1];
             double dt = pt.sim_time - prevPt.sim_time;
             if (dt > 1e-6) {
-                // Approximate distance in meters (using 1 deg ≈ 111,000m)
+                // Approximate distance in meters (using 1 deg ≈ 111,000m), normalizing ±180° wrap
                 double dLatM = (pt.lat - prevPt.lat) * 111000.0;
-                double dLonM = (pt.lon - prevPt.lon) * 111000.0 * std::cos(pt.lat * 3.14159265 / 180.0);
+                double dLonDeg = pt.lon - prevPt.lon;
+                if (dLonDeg > 180.0) dLonDeg -= 360.0;
+                else if (dLonDeg < -180.0) dLonDeg += 360.0;
+                double dLonM = dLonDeg * 111000.0 * std::cos(pt.lat * 3.14159265 / 180.0);
                 double dAltM = pt.alt - prevPt.alt;
                 double dist = std::sqrt(dLatM * dLatM + dLonM * dLonM + dAltM * dAltM);
                 double impliedSpeed = dist / dt;

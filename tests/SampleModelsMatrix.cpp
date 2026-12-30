@@ -159,29 +159,29 @@ Row TestPackage(const QString& pkgDir) {
     row.dualCreate = dualOk ? QStringLiteral("PASS ") + dualDetail
                             : QStringLiteral("FAIL ") + dualDetail;
 
-    // Light multithread lifecycle (may not catch silent races).
+    // Light multithread lifecycle sharing ONE loaded module across 4 threads.
     if (row.name.startsWith(QStringLiteral("ThreadUnsafe"))
         || row.name.startsWith(QStringLiteral("TcPass"))) {
         std::atomic<int> fail{0};
         std::atomic<int> seh{0};
-        auto worker = [&](int id) {
-            DllLoader thr;
-            if (!thr.Load(dll, InterfaceMapping::DefaultHandleBased()).isLoaded) {
-                ++fail;
-                return;
-            }
-            CallContext tctx;
-            tctx.params = MakeParams(static_cast<uint32_t>(10 + id));
-            tctx.handleSlots.assign(4, nullptr);
-            std::string terr;
-            if (!thr.RunLifecycle(tctx, 20, terr)) {
-                ++fail;
-                if (terr.find("SEH") != std::string::npos) ++seh;
-            }
-        };
-        std::vector<std::thread> threads;
-        for (int i = 0; i < 4; ++i) threads.emplace_back(worker, i);
-        for (auto& t : threads) t.join();
+        DllLoader sharedLoader;
+        if (!sharedLoader.Load(dll, InterfaceMapping::DefaultHandleBased()).isLoaded) {
+            ++fail;
+        } else {
+            auto worker = [&](int id) {
+                CallContext tctx;
+                tctx.params = MakeParams(static_cast<uint32_t>(10 + id));
+                tctx.handleSlots.assign(4, nullptr);
+                std::string terr;
+                if (!sharedLoader.RunLifecycle(tctx, 20, terr)) {
+                    ++fail;
+                    if (terr.find("SEH") != std::string::npos) ++seh;
+                }
+            };
+            std::vector<std::thread> threads;
+            for (int i = 0; i < 4; ++i) threads.emplace_back(worker, i);
+            for (auto& t : threads) t.join();
+        }
         row.notes += QStringLiteral(" mt4 fail=%1 seh=%2;")
             .arg(fail.load()).arg(seh.load());
     }
@@ -196,9 +196,11 @@ Row TestPackage(const QString& pkgDir) {
             std::string merr;
             ml.RunLifecycle(mctx, 200, merr);
             const auto after = MemoryUtils::GetCurrentProcessMemory();
-            const double dMB = (after.privateUsageBytes > before.privateUsageBytes)
-                ? (after.privateUsageBytes - before.privateUsageBytes) / (1024.0 * 1024.0)
-                : (after.workingSetBytes - before.workingSetBytes) / (1024.0 * 1024.0);
+            const double dPrivMB = (static_cast<double>(after.privateUsageBytes)
+                - static_cast<double>(before.privateUsageBytes)) / (1024.0 * 1024.0);
+            const double dWsMB = (static_cast<double>(after.workingSetBytes)
+                - static_cast<double>(before.workingSetBytes)) / (1024.0 * 1024.0);
+            const double dMB = (dPrivMB > dWsMB) ? dPrivMB : dWsMB;
             row.notes += QStringLiteral(" memDelta~%1MB@200step;").arg(dMB, 0, 'f', 2);
         }
     }
@@ -220,18 +222,19 @@ int main(int argc, char** argv) {
 
     QTextStream out(stdout);
     out.setCodec("UTF-8");
-    out << "ROOT=" << root << QT_ENDL;
-    out << "time=" << QDateTime::currentDateTime().toString(Qt::ISODate) << QT_ENDL;
+    out << "ROOT=" << root << Qt::endl;
+    out << "time=" << QDateTime::currentDateTime().toString(Qt::ISODate) << Qt::endl;
 
     QDir dir(root);
     if (!dir.exists()) {
-        out << "FAIL: missing root" << QT_ENDL;
+        out << "FAIL: missing root" << Qt::endl;
         return 2;
     }
     CleanupPrivateModuleCopies(dir.absolutePath().toUtf8().toStdString());
 
     // Cross-header pair checks
-    auto pairConflict = [&](const QString& a, const QString& b) {
+    int assertionFailures = 0;
+    auto pairConflict = [&](const QString& a, const QString& b) -> HeaderConflictReport {
         std::vector<std::string> paths;
         for (const QString& name : { a, b }) {
             ModelPackageFiles pkg =
@@ -243,16 +246,34 @@ int main(int argc, char** argv) {
             << " conflictPass=" << (r.overallPass ? "PASS" : "FAIL")
             << " dup=" << r.duplicateTypeCount
             << " odr=" << r.odrConflictCount
-            << " ns=" << r.namespacePollutionCount << QT_ENDL;
+            << " ns=" << r.namespacePollutionCount << Qt::endl;
+        return r;
     };
 
-    out << "==== PAIR HEADER CONFLICTS ====" << QT_ENDL;
-    pairConflict(QStringLiteral("HeaderClash_A"), QStringLiteral("HeaderClash_B"));
-    pairConflict(QStringLiteral("TcPass_A"), QStringLiteral("TcPass_C"));
-    pairConflict(QStringLiteral("TcPass_A"), QStringLiteral("TcPass_B"));
+    out << "==== PAIR HEADER CONFLICTS ====" << Qt::endl;
+    if (QDir(dir.filePath(QStringLiteral("HeaderClash_A"))).exists()
+        && QDir(dir.filePath(QStringLiteral("HeaderClash_B"))).exists()) {
+        const auto r = pairConflict(QStringLiteral("HeaderClash_A"), QStringLiteral("HeaderClash_B"));
+        if (r.overallPass) {
+            out << "ASSERT FAIL: HeaderClash_A+HeaderClash_B expected conflict FAIL" << Qt::endl;
+            ++assertionFailures;
+        }
+    }
+    if (QDir(dir.filePath(QStringLiteral("TcPass_A"))).exists()
+        && QDir(dir.filePath(QStringLiteral("TcPass_C"))).exists()) {
+        const auto r = pairConflict(QStringLiteral("TcPass_A"), QStringLiteral("TcPass_C"));
+        if (!r.overallPass) {
+            out << "ASSERT FAIL: TcPass_A+TcPass_C expected conflict PASS" << Qt::endl;
+            ++assertionFailures;
+        }
+    }
+    if (QDir(dir.filePath(QStringLiteral("TcPass_A"))).exists()
+        && QDir(dir.filePath(QStringLiteral("TcPass_B"))).exists()) {
+        (void)pairConflict(QStringLiteral("TcPass_A"), QStringLiteral("TcPass_B"));
+    }
 
-    out << "==== PER PACKAGE ====" << QT_ENDL;
-    out << "name\tbuild\tpe\tload\tlife\tdualCreate\tnotes" << QT_ENDL;
+    out << "==== PER PACKAGE ====" << Qt::endl;
+    out << "name\tbuild\tpe\tload\tlife\tdualCreate\tnotes" << Qt::endl;
 
     QString csvPath = QDir(QCoreApplication::applicationDirPath())
         .filePath(QStringLiteral("sample_models_matrix.csv"));
@@ -263,30 +284,76 @@ int main(int argc, char** argv) {
         csvPath = r.filePath(QStringLiteral("sample_models_matrix.csv"));
     }
     QFile csv(csvPath);
-    csv.open(QIODevice::WriteOnly | QIODevice::Text);
+    const bool csvOpen = csv.open(QIODevice::WriteOnly | QIODevice::Text);
     QTextStream csvOut(&csv);
     csvOut.setCodec("UTF-8");
-    csvOut << "name,build,pe,load,life,dualCreate,notes\n";
+    if (csvOpen) {
+        csvOut << "name,build,pe,load,life,dualCreate,notes\n";
+    } else {
+        out << "WARN: could not open CSV for writing: " << csvPath << Qt::endl;
+    }
 
     const QFileInfoList pkgs = dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
     for (const QFileInfo& fi : pkgs) {
         Row row = TestPackage(fi.absoluteFilePath());
         out << row.name << '\t' << row.buildCfg << '\t' << row.pe << '\t'
             << row.load << '\t' << row.life << '\t' << row.dualCreate << '\t'
-            << row.notes << QT_ENDL;
+            << row.notes << Qt::endl;
         out.flush();
-        auto esc = [](QString s) {
-            s.replace('"', "\"\"");
-            if (s.contains(',') || s.contains('"') || s.contains('\n'))
-                return QStringLiteral("\"%1\"").arg(s);
-            return s;
-        };
-        csvOut << esc(row.name) << ',' << esc(row.buildCfg) << ',' << esc(row.pe) << ','
-               << esc(row.load) << ',' << esc(row.life) << ',' << esc(row.dualCreate) << ','
-               << esc(row.notes) << '\n';
+        if (csvOpen) {
+            auto esc = [](QString s) {
+                s.replace('"', "\"\"");
+                if (s.contains(',') || s.contains('"') || s.contains('\n'))
+                    return QStringLiteral("\"%1\"").arg(s);
+                return s;
+            };
+            csvOut << esc(row.name) << ',' << esc(row.buildCfg) << ',' << esc(row.pe) << ','
+                   << esc(row.load) << ',' << esc(row.life) << ',' << esc(row.dualCreate) << ','
+                   << esc(row.notes) << '\n';
+        }
+
+        // Regression assertions on built-in sample models
+        if ((row.name == QStringLiteral("ReleaseOnly_A") || row.name == QStringLiteral("ReleaseOnly_B"))
+            && row.buildCfg != QStringLiteral("R=PASS D=FAIL")) {
+            out << "ASSERT FAIL: " << row.name << " expected R=PASS D=FAIL, got " << row.buildCfg << Qt::endl;
+            ++assertionFailures;
+        }
+        if ((row.name == QStringLiteral("SehFault_A") || row.name == QStringLiteral("SehFault_B"))
+            && !(row.life.startsWith(QStringLiteral("FAIL")) && row.life.contains(QStringLiteral("SEH")))) {
+            out << "ASSERT FAIL: " << row.name << " expected SEH lifecycle FAIL, got " << row.life << Qt::endl;
+            ++assertionFailures;
+        }
+        if ((row.name == QStringLiteral("ThreadUnsafe_A") || row.name == QStringLiteral("ThreadUnsafe_B"))
+            && !row.dualCreate.startsWith(QStringLiteral("FAIL"))) {
+            out << "ASSERT FAIL: " << row.name << " expected dualCreate FAIL, got " << row.dualCreate << Qt::endl;
+            ++assertionFailures;
+        }
+        if (row.name == QStringLiteral("TcPass_A") || row.name == QStringLiteral("TcPass_B")
+            || row.name == QStringLiteral("TcPass_C")) {
+            if (row.buildCfg != QStringLiteral("R=PASS D=PASS")
+                || !row.load.startsWith(QStringLiteral("PASS"))
+                || !row.life.startsWith(QStringLiteral("PASS"))
+                || !row.dualCreate.startsWith(QStringLiteral("PASS"))) {
+                out << "ASSERT FAIL: " << row.name << " expected PASS on build/load/life/dualCreate" << Qt::endl;
+                ++assertionFailures;
+            }
+        }
     }
-    csvOut.flush();
-    out << "CSV=" << csvPath << QT_ENDL;
-    out << "ALL DONE" << QT_ENDL;
-    return 0;
+    if (csvOpen) {
+        csvOut.flush();
+        csv.close();
+    }
+    out << "CSV=" << csvPath << Qt::endl;
+    if (assertionFailures > 0) {
+        out << "MATRIX FAILED: " << assertionFailures << " assertion(s) failed" << Qt::endl;
+    } else {
+        out << "ALL DONE (assertions passed)" << Qt::endl;
+    }
+    out.flush();
+    const int exitCode = (assertionFailures == 0) ? 0 : 1;
+    // Loaded buggy sample DLL copies may deadlock in DLL_PROCESS_DETACH on normal exit.
+    if (HasLoadedPrivateModule()) {
+        TerminateProcess(GetCurrentProcess(), static_cast<UINT>(exitCode));
+    }
+    return exitCode;
 }

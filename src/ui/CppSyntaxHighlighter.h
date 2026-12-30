@@ -18,11 +18,11 @@ private:
     struct Rule {
         QRegularExpression pattern;
         QTextCharFormat format;
+        int captureGroup = 0;
     };
 
     QVector<Rule> m_rules;
-    QRegularExpression m_commentStart;
-    QRegularExpression m_commentEnd;
+    QTextCharFormat m_stringFormat;
     QTextCharFormat m_blockCommentFormat;
 };
 

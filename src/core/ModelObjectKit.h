@@ -2,6 +2,7 @@
 #define MODEL_OBJECT_KIT_H
 
 #include <functional>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -14,10 +15,17 @@ public:
     using ValueType = T;
     using Pointer = T*;
 
+    ModelObjPool() = default;
+    ModelObjPool(const ModelObjPool&) = delete;
+    ModelObjPool& operator=(const ModelObjPool&) = delete;
+    ModelObjPool(ModelObjPool&&) noexcept = default;
+    ModelObjPool& operator=(ModelObjPool&&) noexcept = default;
+
     int size() const { return static_cast<int>(m_items.size()); }
     bool empty() const { return m_items.empty(); }
 
     Pointer at(int index) const {
+        if (index < 0 || index >= size()) return nullptr;
         return m_items[static_cast<size_t>(index)];
     }
 
@@ -69,16 +77,16 @@ private:
 
 // 对池中全部对象执行同一条语句。语句里用 obj 表示当前对象，objectId 表示下标。
 // 示例：MODEL_CALL_ALL(g_models, obj->Initialize(objectId, R.lat, dt));
-#define MODEL_CALL_ALL(pool, call) \
+#define MODEL_CALL_ALL(pool, ...) \
     (pool).ForEachInt([&](auto* obj, int objectId) -> int { \
-        call; \
+        __VA_ARGS__; \
         return 0; \
     })
 
 // 按数量复制「创建一个对象」的表达式。第一个参数须为整数常量或变量，不能写 objectCount（界面对象数在 Mo* 函数内不可见）。
-#define MODEL_CREATE_ALL(pool, count, factory_body) \
-    (pool).CreateAll((count), [&](int objectId) -> decltype(factory_body) { \
-        return factory_body; \
+#define MODEL_CREATE_ALL(pool, count, ...) \
+    (pool).CreateAll((count), [&](int objectId) -> typename std::decay<decltype(__VA_ARGS__)>::type { \
+        return (__VA_ARGS__); \
     })
 
 #endif // MODEL_OBJECT_KIT_H

@@ -10,7 +10,7 @@ std::string SehCodeToString(DWORD code) {
     case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:
         return "EXCEPTION_ARRAY_BOUNDS_EXCEEDED (0xC000008C): Out of bounds array index";
     case EXCEPTION_DATATYPE_MISALIGNMENT:
-        return "EXCEPTION_DATATYPE_MISALIGNMENT (0xC000008E): Data alignment fault";
+        return "EXCEPTION_DATATYPE_MISALIGNMENT (0x80000002): Data alignment fault";
     case EXCEPTION_FLT_DENORMAL_OPERAND:
         return "EXCEPTION_FLT_DENORMAL_OPERAND (0xC000008D): Floating point denormal operand";
     case EXCEPTION_FLT_DIVIDE_BY_ZERO:
@@ -35,6 +35,8 @@ std::string SehCodeToString(DWORD code) {
         return "EXCEPTION_IN_PAGE_ERROR (0xC0000006): Page fault / I/O error";
     case EXCEPTION_STACK_OVERFLOW:
         return "EXCEPTION_STACK_OVERFLOW (0xC00000FD): Stack overflow exception";
+    case 0xE06D7363:
+        return "MSVC_CPP_EXCEPTION (0xE06D7363): Uncaught C++ exception across DLL boundary";
     default: {
         std::stringstream ss;
         ss << "UNKNOWN_HARDWARE_EXCEPTION (0x" << std::hex << code << ")";
@@ -44,6 +46,10 @@ std::string SehCodeToString(DWORD code) {
 }
 
 static DWORD FilterSehException(DWORD code) {
+    if (IsDebuggerPresent()
+        && (code == EXCEPTION_BREAKPOINT || code == EXCEPTION_SINGLE_STEP)) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     return EXCEPTION_EXECUTE_HANDLER;
 }
 

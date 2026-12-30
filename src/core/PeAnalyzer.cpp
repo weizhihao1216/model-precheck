@@ -1,5 +1,4 @@
 #include "PeAnalyzer.h"
-#include "../utils/QtCompat.h"
 #include "../utils/SehHelper.h"
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -111,6 +110,10 @@ PeAnalysisReport PeAnalyzer::AnalyzeDll(const std::string& dllPath,
     IMAGE_DATA_DIRECTORY exportDataDir = { 0, 0 };
 
     if (machine == IMAGE_FILE_MACHINE_AMD64) {
+        if (dwNtHeaderOffset + sizeof(IMAGE_NT_HEADERS64) > fileSize) {
+            report.logMessages.push_back("ERROR: Truncated PE64 NT headers.");
+            return report;
+        }
         report.architecture = "x64 (AMD64)";
         report.is64Bit = true;
         PIMAGE_NT_HEADERS64 pNtHeaders64 = reinterpret_cast<PIMAGE_NT_HEADERS64>(pBase + dwNtHeaderOffset);
@@ -127,6 +130,16 @@ PeAnalysisReport PeAnalyzer::AnalyzeDll(const std::string& dllPath,
         report.architecture = "Unsupported Architecture";
         report.logMessages.push_back("ERROR: Unsupported CPU Machine type: " + std::to_string(machine));
         return report;
+    }
+
+    // Validate section header array fits within the buffered PE file
+    if (pSectionHeader) {
+        const size_t secOffset = static_cast<size_t>(reinterpret_cast<BYTE*>(pSectionHeader) - pBase);
+        if (secOffset > fileSize
+            || static_cast<size_t>(numberOfSections) * sizeof(IMAGE_SECTION_HEADER) > fileSize - secOffset) {
+            report.logMessages.push_back("ERROR: PE section header table extends beyond end of file.");
+            return report;
+        }
     }
 
     // Check host process architecture (this application is 64-bit)
@@ -262,8 +275,18 @@ PeAnalysisReport PeAnalyzer::AnalyzeDll(const std::string& dllPath,
 
     report.logMessages.push_back("INFO: 导出函数符号解析完成，共包含 " + std::to_string(report.exportedSymbols.size()) + " 个导出符号。");
 
-    // PE Pass condition depends on architecture match and zero missing required DLL dependencies
-    report.overallPass = (report.isArchMatch && report.missingDependencyCount == 0);
+    if (!requiredExports.empty()) {
+        for (const auto& req : requiredExports) {
+            if (req.empty()) continue;
+            if (std::find(exportedNames.begin(), exportedNames.end(), req) == exportedNames.end()) {
+                report.missingExportCount++;
+                report.logMessages.push_back("ERROR: Missing required export symbol: " + req);
+            }
+        }
+    }
+
+    // PE Pass condition depends on architecture match, zero missing dependencies, and zero missing required exports
+    report.overallPass = (report.isArchMatch && report.missingDependencyCount == 0 && report.missingExportCount == 0);
     return report;
 }
 

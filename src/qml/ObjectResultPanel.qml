@@ -1,6 +1,6 @@
-import QtQuick 2.11
-import QtQuick.Controls 2.4
-import QtQuick.Layouts 1.11
+import QtQuick 2.14
+import QtQuick.Controls 2.14
+import QtQuick.Layouts 1.14
 import "NumberFormat.js" as NumberFormat
 
 // 多对象测试的内嵌结果面板：结论 + 基线/交错坐标对照表（左右两张，逐行一一对应），无需弹出独立窗口。
@@ -9,6 +9,8 @@ Item {
     implicitHeight: panelCol.implicitHeight
 
     property var trajectorySeries: []
+    property bool compact: false
+    property bool syncingScroll: false
     property var resultItems: []
     property string verdict: ""
     property string summary: ""
@@ -64,7 +66,7 @@ Item {
     ColumnLayout {
         id: panelCol
         anchors.fill: parent
-        spacing: panel.height < 250 ? 4 : 8
+        spacing: panel.compact ? 4 : 8
 
         RowLayout {
             Layout.fillWidth: true
@@ -176,8 +178,8 @@ Item {
         RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: false
-            Layout.minimumHeight: panel.height < 250 ? 90 : 120
-            Layout.preferredHeight: panel.height < 250 ? 110 : 136
+            Layout.minimumHeight: panel.compact ? 90 : 120
+            Layout.preferredHeight: panel.compact ? 110 : 136
             implicitHeight: Layout.preferredHeight
             visible: panel.verdict.length > 0
             spacing: 8
@@ -202,8 +204,8 @@ Item {
 
                     ColumnLayout {
                         anchors.fill: parent
-                        anchors.margins: panel.height < 250 ? 6 : 10
-                        spacing: panel.height < 250 ? 4 : 6
+                        anchors.margins: panel.compact ? 6 : 10
+                        spacing: panel.compact ? 4 : 6
 
                         Text {
                             Layout.fillWidth: true
@@ -216,7 +218,7 @@ Item {
 
                         Rectangle {
                             Layout.fillWidth: true
-                            implicitHeight: panel.height < 250 ? 22 : 26
+                            implicitHeight: panel.compact ? 22 : 26
                             radius: 4
                             color: "#f1f5f9"
                             RowLayout {
@@ -257,16 +259,22 @@ Item {
                             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                             // 两张表行数一致，滚动时保持同步，便于逐行比对。
                             onContentYChanged: {
+                                if (panel.syncingScroll) return
                                 var other = panel.pointLists[tableCard.tableKey === "baseline"
                                                              ? "interleaved" : "baseline"]
-                                if (other && Math.abs(other.contentY - contentY) > 0.5)
-                                    other.contentY = contentY
+                                if (other && Math.abs(other.contentY - contentY) > 0.5) {
+                                    var maxY = Math.max(0, other.contentHeight - other.height)
+                                    panel.syncingScroll = true
+                                    other.contentY = Math.max(0, Math.min(contentY, maxY))
+                                    panel.syncingScroll = false
+                                }
                             }
                             Component.onCompleted: panel.pointLists[tableCard.tableKey] = pointList
+                            Component.onDestruction: delete panel.pointLists[tableCard.tableKey]
 
                             delegate: RowLayout {
                                 width: pointList.width - 12
-                                height: panel.height < 250 ? 20 : 24
+                                height: panel.compact ? 20 : 24
                                 spacing: 6
                                 Text {
                                     Layout.preferredWidth: 44

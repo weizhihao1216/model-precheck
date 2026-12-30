@@ -1,6 +1,6 @@
-import QtQuick 2.11
-import QtQuick.Controls 2.4
-import QtQuick.Layouts 1.11
+import QtQuick 2.14
+import QtQuick.Controls 2.14
+import QtQuick.Layouts 1.14
 
 // 轨迹点经纬度数据表：序号 / 对象 / 经度 / 纬度，可滚动，避免只靠图形判断数据。
 Rectangle {
@@ -26,7 +26,7 @@ Rectangle {
                 if (out.length >= maxRows)
                     return out
                 out.push({
-                    "seq": out.length,
+                    "seq": out.length + 1,
                     "label": singleTrajectory
                              ? ""
                              : ("#" + all[s].objectId + (all[s].baseline ? qsTr(" 基准") : "")),
@@ -94,7 +94,7 @@ Rectangle {
             model: table.rows
             ScrollBar.vertical: ScrollBar { }
             delegate: RowLayout {
-                width: ListView.view.width
+                width: ListView.view ? Math.max(0, ListView.view.width - 12) : 0
                 spacing: 4
                 Text {
                     Layout.preferredWidth: 32

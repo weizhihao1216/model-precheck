@@ -4,6 +4,8 @@
 #include <sstream>
 #include <iomanip>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <ctime>
 
 #ifdef _WIN32
@@ -13,10 +15,13 @@
 #include <windows.h>
 #endif
 
-#include <QtPrintSupport/QPrinter>
+#include <QtGui/QPageLayout>
+#include <QtGui/QPageSize>
+#include <QtGui/QPdfWriter>
 #include <QtGui/QTextDocument>
 #include <QtCore/QFileInfo>
 #include <QtCore/QDir>
+#include <QtCore/QSaveFile>
 #include <QtCore/QString>
 
 namespace {
@@ -25,29 +30,32 @@ static inline std::string EscapeHtml(const std::string& input) {
     return ReportGenerator::EscapeHtml(input);
 }
 
+bool IsLoadSkipped(const LoadResult& r) {
+    return !r.isLoaded
+        && (r.errorLog.compare(0, 5, "SKIP:") == 0
+            || r.errorLog.find("SKIP:") != std::string::npos);
+}
+
+std::string FormatHexCode(unsigned long code) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "0x%08lX", code);
+    return std::string(buf);
+}
 
 bool WriteTextFile(const std::string& outputPath, const std::string& content) {
     if (outputPath.empty()) return false;
-    QString qPath = QString::fromUtf8(outputPath.c_str(), static_cast<int>(outputPath.size()));
-    QFileInfo fi(qPath);
-    QDir().mkpath(fi.absolutePath());
+    const QString qPath = QString::fromUtf8(outputPath.c_str(), static_cast<int>(outputPath.size()));
+    const QFileInfo fi(qPath);
+    if (!QDir().mkpath(fi.absolutePath())) return false;
 
-#ifdef _WIN32
-    int len = MultiByteToWideChar(CP_UTF8, 0, outputPath.c_str(), -1, nullptr, 0);
-    if (len > 1) {
-        std::wstring wpath(static_cast<size_t>(len - 1), L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, outputPath.c_str(), -1, &wpath[0], len);
-        std::ofstream file(wpath.c_str(), std::ios::out | std::ios::trunc);
-        if (file.is_open()) {
-            file << content;
-            return true;
-        }
+    QSaveFile file(qPath);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) return false;
+    const qint64 expected = static_cast<qint64>(content.size());
+    if (expected > 0 && file.write(content.data(), expected) != expected) {
+        file.cancelWriting();
+        return false;
     }
-#endif
-    std::ofstream file(outputPath, std::ios::out | std::ios::trunc);
-    if (!file.is_open()) return false;
-    file << content;
-    return true;
+    return file.commit();
 }
 
 /**
@@ -55,7 +63,13 @@ bool WriteTextFile(const std::string& outputPath, const std::string& content) {
  * 容差、位置偏差等小量级数值都用它显示；末尾多余的 0 会被去掉。
  */
 std::string PlainDecimal(double value, int maxDecimals = 18) {
+    if (std::isnan(value)) return "NaN";
+    if (std::isinf(value)) return value < 0.0 ? "-Inf" : "Inf";
     std::ostringstream stream;
+    if (std::fabs(value) >= 1e12) {
+        stream << std::setprecision(12) << value;
+        return stream.str();
+    }
     stream << std::fixed << std::setprecision(maxDecimals) << value;
     std::string text = stream.str();
     if (text.find('.') != std::string::npos) {
@@ -63,7 +77,8 @@ std::string PlainDecimal(double value, int maxDecimals = 18) {
         text.erase(lastDigit == std::string::npos ? 0 : lastDigit + 1);
         if (!text.empty() && text.back() == '.') text.pop_back();
     }
-    return text.empty() ? std::string("0") : text;
+    if (text.empty() || text == "-0") return "0";
+    return text;
 }
 
 /** Shared CSS aligned with app UI (light theme + teal accent). */
@@ -125,27 +140,41 @@ std::string ReportGenerator::GenerateHtml(const CombinedPrecheckReport& report) 
         || report.loadReport.boundSymbolCount > 0
         || report.loadReport.missingSymbolCount > 0;
     const bool perfRanTop = !report.perfReport.realtimeVerdict.empty();
-    if (headerRanTop || libRanTop || peRanTop || loadRanTop || perfRanTop
+    const bool trajRanTop = report.trajReport.totalDataPoints > 0;
+    const bool moRanTop = !report.multiObjectReport.verdict.empty();
+    const bool loadSkippedTop = IsLoadSkipped(report.loadReport);
+    if (headerRanTop || libRanTop || peRanTop || loadRanTop || perfRanTop || trajRanTop || moRanTop
         || !report.multiThreadReport.verdict.empty() || !report.multiModelReport.verdict.empty()) {
         bool anyFail = false;
+        bool anyWarn = false;
         if (headerRanTop
             && (!report.headerReport.overallPass || !report.headerConflictReport.overallPass)) anyFail = true;
         if (libRanTop && !report.libReport.overallPass) anyFail = true;
         if (peRanTop && !report.peReport.overallPass) anyFail = true;
-        if (loadRanTop && !report.loadReport.isLoaded) anyFail = true;
-        if (perfRanTop && report.perfReport.realtimeVerdict == "FAIL") anyFail = true;
+        if (loadRanTop && !loadSkippedTop
+            && (!report.loadReport.isLoaded || report.loadReport.missingSymbolCount > 0)) anyFail = true;
+        if (perfRanTop) {
+            if (report.perfReport.realtimeVerdict == "FAIL") anyFail = true;
+            else if (report.perfReport.realtimeVerdict == "WARNING") anyWarn = true;
+        }
+        if (trajRanTop && !report.trajReport.overallPass) anyFail = true;
         if (report.multiThreadReport.verdict == "FAIL") anyFail = true;
+        else if (report.multiThreadReport.verdict == "WARNING") anyWarn = true;
         if (report.multiModelReport.verdict == "FAIL") anyFail = true;
+        else if (report.multiModelReport.verdict == "WARNING") anyWarn = true;
+        if (moRanTop) {
+            if (report.multiObjectReport.verdict == "FAIL") anyFail = true;
+            else if (report.multiObjectReport.verdict == "WARNING") anyWarn = true;
+        }
         if (anyFail) {
             badgeColor = "#d94b55";
             verdictText = "FAIL";
+        } else if (anyWarn) {
+            badgeColor = "#e39a16";
+            verdictText = "WARNING";
         } else {
             badgeColor = "#169b62";
             verdictText = "PASS";
-        }
-        if (perfRanTop && report.perfReport.realtimeVerdict == "WARNING" && verdictText != "FAIL") {
-            badgeColor = "#e39a16";
-            verdictText = "WARNING";
         }
     } else {
         verdictText = "N/A";
@@ -160,8 +189,8 @@ std::string ReportGenerator::GenerateHtml(const CombinedPrecheckReport& report) 
          << "  <div style=\"display: flex; justify-content: space-between; align-items: center;\">\n"
          << "    <div>\n"
          << "      <h1>第三方武器模型 DLL 集成预检报告</h1>\n"
-         << "      <p class=\"muted\">目标文件: <code>" << report.dllPath << "</code></p>\n"
-         << "      <p class=\"muted\">生成时间: " << report.timestamp << "</p>\n"
+         << "      <p class=\"muted\">目标文件: <code>" << EscapeHtml(report.dllPath) << "</code></p>\n"
+         << "      <p class=\"muted\">生成时间: " << EscapeHtml(report.timestamp) << "</p>\n"
          << "    </div>\n"
          << "    <div>\n"
          << "      <span class=\"badge\" style=\"background-color: " << badgeColor << ";\">" << verdictText << "</span>\n"
@@ -177,7 +206,7 @@ std::string ReportGenerator::GenerateHtml(const CombinedPrecheckReport& report) 
         const bool headerPass = report.headerReport.overallPass
             && report.headerConflictReport.overallPass;
         html << "    <tr><td>1. 头文件(.h)规范预检</td><td>编码校验/extern \"C\"/接口原型</td><td>编码: "
-             << report.headerReport.encoding << " | extern \"C\": " << (report.headerReport.hasExternC ? "有" : "无")
+             << EscapeHtml(report.headerReport.encoding) << " | extern \"C\": " << (report.headerReport.hasExternC ? "有" : "无")
              << " | 重名: " << report.headerConflictReport.duplicateTypeCount
              << " | ODR: " << report.headerConflictReport.odrConflictCount
              << " | 命名空间污染: " << report.headerConflictReport.namespacePollutionCount
@@ -189,7 +218,7 @@ std::string ReportGenerator::GenerateHtml(const CombinedPrecheckReport& report) 
 
     if (!report.libPath.empty()) {
         html << "    <tr><td>2. LIB 库(.lib)规范预检</td><td>COFF架构/导入库类型/符号匹配</td><td>"
-             << report.libReport.architecture << " / " << report.libReport.libType
+             << EscapeHtml(report.libReport.architecture) << " / " << EscapeHtml(report.libReport.libType)
              << "</td><td class=\"" << (report.libReport.overallPass ? "pass\">PASS" : "fail\">FAIL") << "</td></tr>\n";
     } else {
         html << "    <tr><td>2. LIB 库(.lib)规范预检</td><td>COFF架构/导入库类型/符号匹配</td>"
@@ -216,11 +245,13 @@ std::string ReportGenerator::GenerateHtml(const CombinedPrecheckReport& report) 
     };
 
     html << "    <tr><td>3. DLL 文件与依赖检查</td><td>架构匹配/运行库类型/依赖文件完整性</td><td>"
-         << (peRan ? (report.peReport.architecture + " / " + report.peReport.crtLinkage) : std::string("未执行一键预检"))
+         << (peRan ? EscapeHtml(report.peReport.architecture + " / " + report.peReport.crtLinkage) : std::string("未执行一键预检"))
          << "</td><td class=\"" << statusCell(peRan, pePass) << "</td></tr>\n"
          << "    <tr><td>4. DLL 接口与加载检查</td><td>导出接口/安全加载/异常保护</td><td>";
     if (!loadRan) {
         html << "未执行一键预检</td><td class=\"warn\">N/A</td></tr>\n";
+    } else if (loadSkippedTop) {
+        html << "已跳过 (Debug/SKIP)</td><td class=\"warn\">SKIP</td></tr>\n";
     } else {
         const bool interfaceLoadPass = report.loadReport.isLoaded
             && report.loadReport.missingSymbolCount == 0;
@@ -249,26 +280,27 @@ std::string ReportGenerator::GenerateHtml(const CombinedPrecheckReport& report) 
          << "</td><td class=\"" << statusCell(trajectoryRan, report.trajReport.overallPass)
          << "</td></tr>\n";
     html << "    <tr><td>8. 多型号并行</td><td>多路径头文件/DLL 按数量并发</td><td>"
-         << (multiModelRan ? report.multiModelReport.summary : "未执行")
+         << (multiModelRan ? EscapeHtml(report.multiModelReport.summary) : "未执行")
          << "</td><td class=\""
          << (!multiModelRan ? "warn\">N/A"
             : (report.multiModelReport.verdict == "PASS" ? "pass\">PASS"
                : (report.multiModelReport.verdict == "WARNING" ? "warn\">WARNING" : "fail\">FAIL")))
          << "</td></tr>\n"
          << "    <tr><td>9. 多线程稳定性</td><td>并行多线程 UserMain</td><td>"
-         << (multiThreadRan ? report.multiThreadReport.summary : "未执行")
+         << (multiThreadRan ? EscapeHtml(report.multiThreadReport.summary) : "未执行")
          << "</td><td class=\""
          << (!multiThreadRan ? "warn\">N/A"
             : (report.multiThreadReport.verdict == "PASS" ? "pass\">PASS"
                : (report.multiThreadReport.verdict == "WARNING" ? "warn\">WARNING" : "fail\">FAIL")))
          << "</td></tr>\n";
     html << "    <tr><td>10. 单线程多对象测试</td><td>逐对象基线/单线程交错/状态串扰</td><td>"
-         << (multiObjectRan ? report.multiObjectReport.summary
+         << (multiObjectRan ? EscapeHtml(report.multiObjectReport.summary)
                             : (report.multiObjectConfigured ? "映射 Harness 尚未生成或未执行"
                                                             : "未完成多对象接口映射"))
          << "</td><td class=\""
          << (!multiObjectRan ? "warn\">N/A"
-             : (report.multiObjectReport.verdict == "PASS" ? "pass\">PASS" : "fail\">FAIL"))
+             : (report.multiObjectReport.verdict == "PASS" ? "pass\">PASS"
+                : (report.multiObjectReport.verdict == "WARNING" ? "warn\">WARNING" : "fail\">FAIL")))
          << "</td></tr>\n"
          << "  </table>\n\n";
 
@@ -276,8 +308,8 @@ std::string ReportGenerator::GenerateHtml(const CombinedPrecheckReport& report) 
     if (!report.headerPath.empty()) {
         html << "  <h2>2. 头文件 (.h) 接口规范预检分析</h2>\n"
              << "  <div class=\"card\">\n"
-             << "    <p><b>头文件路径:</b> <code>" << report.headerPath << "</code></p>\n"
-             << "    <p><b>文本编码格式:</b> " << report.headerReport.encoding << "</p>\n"
+             << "    <p><b>头文件路径:</b> <code>" << EscapeHtml(report.headerPath) << "</code></p>\n"
+             << "    <p><b>文本编码格式:</b> " << EscapeHtml(report.headerReport.encoding) << "</p>\n"
              << "    <p><b>extern \"C\" 保护:</b> " << (report.headerReport.hasExternC ? "<span class=\"pass\">已包含</span>" : "<span class=\"fail\">未检测到</span>") << "</p>\n"
              << "    <p><b>__declspec 动态库宏:</b> " << (report.headerReport.hasDeclspec ? "<span class=\"pass\">包含</span>" : "无") << "</p>\n"
              << "    <p><b>结构体/类型重名:</b> " << report.headerConflictReport.duplicateTypeCount
@@ -301,17 +333,17 @@ std::string ReportGenerator::GenerateHtml(const CombinedPrecheckReport& report) 
     if (!report.libPath.empty()) {
         html << "  <h2>3. LIB 库 (.lib) 静态结构预检分析</h2>\n"
              << "  <div class=\"card\">\n"
-             << "    <p><b>LIB 库路径:</b> <code>" << report.libPath << "</code></p>\n"
-             << "    <p><b>目标 CPU 架构:</b> " << report.libReport.architecture << "</p>\n"
-             << "    <p><b>归档库鉴定类型:</b> " << report.libReport.libType << "</p>\n"
+             << "    <p><b>LIB 库路径:</b> <code>" << EscapeHtml(report.libPath) << "</code></p>\n"
+             << "    <p><b>目标 CPU 架构:</b> " << EscapeHtml(report.libReport.architecture) << "</p>\n"
+             << "    <p><b>归档库鉴定类型:</b> " << EscapeHtml(report.libReport.libType) << "</p>\n"
              << "  </div>\n\n";
     }
 
     // Section 4: PE Analysis
     html << "  <h2>4. 静态 PE 结构与依赖库分析</h2>\n"
          << "  <div class=\"card\">\n"
-         << "    <p><b>目标 CPU 架构:</b> " << report.peReport.architecture << " (宿主框架: x64)</p>\n"
-         << "    <p><b>CRT 链接模式:</b> " << report.peReport.crtLinkage << "</p>\n"
+         << "    <p><b>目标 CPU 架构:</b> " << EscapeHtml(report.peReport.architecture) << " (宿主框架: x64)</p>\n"
+         << "    <p><b>CRT 链接模式:</b> " << EscapeHtml(report.peReport.crtLinkage) << "</p>\n"
          << "    <p><b>缺失依赖项数量:</b> " << report.peReport.missingDependencyCount << " 个</p>\n"
          << "  </div>\n"
          << "  <h3>4.1 依赖库扫描明细 (Import Directory)</h3>\n"
@@ -393,7 +425,7 @@ std::string ReportGenerator::GenerateHtml(const CombinedPrecheckReport& report) 
              << "    <p><b>判定:</b> <span class=\""
              << (cr.verdict == "PASS" ? "pass" : (cr.verdict == "WARNING" ? "warn" : "fail"))
              << "\">" << (cr.verdict.empty() ? "N/A" : cr.verdict) << "</span></p>\n"
-             << "    <p>" << cr.summary << "</p>\n";
+             << "    <p>" << EscapeHtml(cr.summary) << "</p>\n";
         if (!cr.threadResults.empty()) {
             const bool isMultiModel = (cr.mode == ConcurrencyTestMode::MultiModel);
             html << "  </div>\n  <table>\n    <tr><th>"
@@ -402,11 +434,11 @@ std::string ReportGenerator::GenerateHtml(const CombinedPrecheckReport& report) 
             for (const auto& tr : cr.threadResults) {
                 html << "    <tr><td>";
                 if (isMultiModel) {
-                    html << tr.modelName << "[" << tr.instanceId << "]";
+                    html << EscapeHtml(tr.modelName) << "[" << tr.instanceId << "]";
                 } else {
                     html << "#" << tr.threadId;
                 }
-                html << "</td><td>" << tr.randomSummary
+                html << "</td><td>" << EscapeHtml(tr.randomSummary)
                      << "</td><td>" << tr.userReturnCode
                      << "</td><td>";
                 if (tr.exceptionOccurred) {
@@ -507,9 +539,9 @@ std::string ReportGenerator::GenerateDualBuildHtml(const DualBuildPrecheckReport
          << "  <div style=\"display: flex; justify-content: space-between; align-items: center;\">\n"
          << "    <div>\n"
          << "      <h1>三方武器模型包 (Release & Debug 双版本) 预检报告</h1>\n"
-         << "      <p class=\"muted\">型号: <b>" << (dualReport.modelName.empty() ? "(未命名)" : dualReport.modelName) << "</b></p>\n"
-         << "      <p class=\"muted\">模型包路径: <code>" << dualReport.packageDir << "</code></p>\n"
-         << "      <p class=\"muted\">生成时间: " << dualReport.timestamp << "</p>\n"
+         << "      <p class=\"muted\">型号: <b>" << EscapeHtml(dualReport.modelName.empty() ? "(未命名)" : dualReport.modelName) << "</b></p>\n"
+         << "      <p class=\"muted\">模型包路径: <code>" << EscapeHtml(dualReport.packageDir) << "</code></p>\n"
+         << "      <p class=\"muted\">生成时间: " << EscapeHtml(dualReport.timestamp) << "</p>\n"
          << "    </div>\n"
          << "    <div>\n"
          << "      <span class=\"badge\" style=\"background-color: " << badgeColor << ";\">" << verdictText << "</span>\n"
@@ -531,8 +563,8 @@ std::string ReportGenerator::GenerateDualBuildHtml(const DualBuildPrecheckReport
         html << "  <table>\n"
              << "    <tr><th>头文件路径</th><th>文本编码</th><th>extern \"C\" 保护</th><th>提取接口函数数</th><th>预检判定</th></tr>\n";
         for (const auto& hRep : dualReport.headerReports) {
-            html << "    <tr><td><code>" << hRep.filePath << "</code></td>"
-                 << "<td>" << hRep.encoding << "</td>"
+            html << "    <tr><td><code>" << EscapeHtml(hRep.filePath) << "</code></td>"
+                 << "<td>" << EscapeHtml(hRep.encoding) << "</td>"
                  << "<td>" << (hRep.hasExternC ? "有" : "无") << "</td>"
                  << "<td>" << hRep.declaredFunctions.size() << " 个</td>"
                  << "<td class=\"" << (hRep.overallPass ? "pass\">PASS" : "fail\">FAIL") << "</td></tr>\n";
@@ -548,9 +580,9 @@ std::string ReportGenerator::GenerateDualBuildHtml(const DualBuildPrecheckReport
         html << "  <table>\n"
              << "    <tr><th>LIB 库文件路径</th><th>目标 CPU 架构</th><th>库类型区分</th><th>预检判定</th></tr>\n";
         for (const auto& lRep : dualReport.libReports) {
-            html << "    <tr><td><code>" << lRep.filePath << "</code></td>"
-                 << "<td>" << lRep.architecture << "</td>"
-                 << "<td>" << lRep.libType << "</td>"
+            html << "    <tr><td><code>" << EscapeHtml(lRep.filePath) << "</code></td>"
+                 << "<td>" << EscapeHtml(lRep.architecture) << "</td>"
+                 << "<td>" << EscapeHtml(lRep.libType) << "</td>"
                  << "<td class=\"" << (lRep.overallPass ? "pass\">PASS" : "fail\">FAIL") << "</td></tr>\n";
         }
         html << "  </table>\n\n";
@@ -564,10 +596,11 @@ std::string ReportGenerator::GenerateDualBuildHtml(const DualBuildPrecheckReport
         html << "  <table>\n"
              << "    <tr><th>DLL 文件路径</th><th>版本配置</th><th>CPU 架构与 CRT 模式</th><th>SEH 加载</th><th>推演平均耗时</th><th>预检判定</th></tr>\n";
         for (const auto& dRep : dualReport.dllReports) {
-            html << "    <tr><td><code>" << dRep.dllPath << "</code></td>"
-                 << "<td>" << dRep.buildConfig << "</td>"
-                 << "<td>" << dRep.peReport.architecture << " / " << dRep.peReport.crtLinkage << "</td>"
-                 << "<td class=\"" << (dRep.loadReport.isLoaded ? "pass\">PASS" : "fail\">FAIL") << "</td>"
+            const bool dSkipped = IsLoadSkipped(dRep.loadReport);
+            html << "    <tr><td><code>" << EscapeHtml(dRep.dllPath) << "</code></td>"
+                 << "<td>" << EscapeHtml(dRep.buildConfig) << "</td>"
+                 << "<td>" << EscapeHtml(dRep.peReport.architecture) << " / " << EscapeHtml(dRep.peReport.crtLinkage) << "</td>"
+                 << "<td class=\"" << (dSkipped ? "warn\">SKIP" : (dRep.loadReport.isLoaded ? "pass\">PASS" : "fail\">FAIL")) << "</td>"
                  << "<td>" << dRep.perfReport.avgTimeMs << " ms</td>"
                  << "<td class=\"" << (dRep.overallPass ? "pass\">PASS" : "fail\">FAIL") << "</td></tr>\n";
         }
@@ -587,7 +620,7 @@ std::string ReportGenerator::GenerateDualBuildHtml(const DualBuildPrecheckReport
     if (!cReport.matchedFunctions.empty()) {
         html << "    <p><b>✅ 匹配一致的函数原型 (" << cReport.matchedFunctions.size() << " 个):</b> ";
         for (size_t i = 0; i < cReport.matchedFunctions.size(); ++i) {
-            html << "<code>" << cReport.matchedFunctions[i] << "</code>" << (i + 1 < cReport.matchedFunctions.size() ? ", " : "");
+            html << "<code>" << EscapeHtml(cReport.matchedFunctions[i]) << "</code>" << (i + 1 < cReport.matchedFunctions.size() ? ", " : "");
         }
         html << "</p>\n";
     }
@@ -595,7 +628,7 @@ std::string ReportGenerator::GenerateDualBuildHtml(const DualBuildPrecheckReport
     if (!cReport.declaredButNotExported.empty()) {
         html << "    <p class=\"fail\"><b>⚠️ 头文件声明但二进制未导出 (" << cReport.declaredButNotExported.size() << " 个，可能引发 LNK2019 链接错误):</b> ";
         for (size_t i = 0; i < cReport.declaredButNotExported.size(); ++i) {
-            html << "<code>" << cReport.declaredButNotExported[i] << "</code>" << (i + 1 < cReport.declaredButNotExported.size() ? ", " : "");
+            html << "<code>" << EscapeHtml(cReport.declaredButNotExported[i]) << "</code>" << (i + 1 < cReport.declaredButNotExported.size() ? ", " : "");
         }
         html << "</p>\n";
     }
@@ -638,7 +671,7 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
     int headerTotal = 0, headerPass = 0, libTotal = 0, libPass = 0;
     int duplicateTypes = 0, odrConflicts = 0, namespaceRisks = 0;
     bool headerConflictsPass = true;
-    int dllTotal = 0, dllPePass = 0, dllLoadPass = 0, missingExports = 0;
+    int dllTotal = 0, dllPePass = 0, dllLoadAttempted = 0, dllLoadPass = 0, dllLoadSkip = 0, missingExports = 0;
     bool peRan = false;
     for (const auto& m : fleetReport.modelReports) {
         headerTotal += static_cast<int>(m.headerReports.size());
@@ -648,8 +681,13 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
         for (const auto& d : m.dllReports) {
             ++dllTotal;
             if (d.peReport.overallPass) ++dllPePass;
-            if (d.loadReport.isLoaded) ++dllLoadPass;
-            missingExports += d.loadReport.missingSymbolCount;
+            if (IsLoadSkipped(d.loadReport)) {
+                ++dllLoadSkip;
+            } else {
+                ++dllLoadAttempted;
+                missingExports += d.loadReport.missingSymbolCount;
+                if (d.loadReport.isLoaded && d.loadReport.missingSymbolCount == 0) ++dllLoadPass;
+            }
         }
     }
     duplicateTypes = fleetReport.crossModelHeaderConflictReport.duplicateTypeCount;
@@ -664,31 +702,48 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
     int multiObjectCompiled = 0;
     int multiObjectTested = 0;
     int multiObjectPassed = 0;
+    int multiObjectWarned = 0;
+    int multiObjectFailed = 0;
     for (const auto& model : fleetReport.multiObjectReports) {
         if (model.configured) ++multiObjectConfigured;
         if (model.harnessCompiled) ++multiObjectCompiled;
         if (!model.report.verdict.empty()) {
             ++multiObjectTested;
             if (model.report.verdict == "PASS") ++multiObjectPassed;
+            else if (model.report.verdict == "WARNING") ++multiObjectWarned;
+            else ++multiObjectFailed;
         }
     }
-    const bool multiObjectRan = multiObjectTested > 0;
+    const auto& fleetMoTop = fleetReport.fleetMultiObjectReport;
+    const bool fleetMoRan = !fleetMoTop.verdict.empty();
+    const bool fleetMoWarn = fleetMoRan && fleetMoTop.verdict == "WARNING";
+    const bool fleetMoFail = fleetMoRan && fleetMoTop.verdict != "PASS" && !fleetMoWarn;
+    const bool multiObjectRan = multiObjectTested > 0 || fleetMoRan;
     const bool packageRan = headerTotal > 0 || libTotal > 0 || peRan;
 
-    bool anyFail = peRan && (dllPePass < dllTotal || dllLoadPass < dllTotal);
+    bool anyFail = false;
+    bool anyWarn = false;
+    if (peRan && (dllPePass < dllTotal || dllLoadPass < dllLoadAttempted || missingExports > 0)) anyFail = true;
     if (headerTotal > 0 && headerPass < headerTotal) anyFail = true;
     if (!headerConflictsPass) anyFail = true;
     if (libTotal > 0 && libPass < libTotal) anyFail = true;
-    if (perfRan && fleetReport.perfReport.realtimeVerdict == "FAIL") anyFail = true;
+    if (perfRan) {
+        if (fleetReport.perfReport.realtimeVerdict == "FAIL") anyFail = true;
+        else if (fleetReport.perfReport.realtimeVerdict == "WARNING") anyWarn = true;
+    }
     if (fleetReport.trajectoryModelsTested > 0
         && fleetReport.trajectoryModelsPassed != fleetReport.trajectoryModelsTested) anyFail = true;
     if (fleetReport.multiModelReport.verdict == "FAIL") anyFail = true;
+    else if (fleetReport.multiModelReport.verdict == "WARNING") anyWarn = true;
     if (fleetReport.multiThreadReport.verdict == "FAIL") anyFail = true;
-    if (multiObjectRan && multiObjectPassed < multiObjectTested) anyFail = true;
+    else if (fleetReport.multiThreadReport.verdict == "WARNING") anyWarn = true;
+    if (multiObjectFailed > 0 || fleetMoFail) anyFail = true;
+    else if (multiObjectWarned > 0 || fleetMoWarn) anyWarn = true;
     if (!fleetReport.overallPass && peRan) anyFail = true;
 
-    std::string badgeColor = anyFail ? "#d94b55" : (packageRan || perfRan || multiModelRan || multiThreadRan || multiObjectRan ? "#169b62" : "#60708a");
-    std::string verdictText = anyFail ? "FAIL" : (packageRan || perfRan || multiModelRan || multiThreadRan || multiObjectRan ? "PASS" : "N/A");
+    const bool anyRan = packageRan || perfRan || multiModelRan || multiThreadRan || multiObjectRan;
+    std::string badgeColor = anyFail ? "#d94b55" : (anyWarn ? "#e39a16" : (anyRan ? "#169b62" : "#60708a"));
+    std::string verdictText = anyFail ? "FAIL" : (anyWarn ? "WARNING" : (anyRan ? "PASS" : "N/A"));
 
     auto statusCell = [](bool ran, bool pass) -> std::string {
         if (!ran) return "warn\">N/A";
@@ -704,7 +759,7 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
          << "    <div>\n"
          << "      <h1>多型号武器模型预检总报告</h1>\n"
          << "      <p class=\"muted\">型号数量: " << fleetReport.modelReports.size() << "</p>\n"
-         << "      <p class=\"muted\">生成时间: " << fleetReport.timestamp << "</p>\n"
+         << "      <p class=\"muted\">生成时间: " << EscapeHtml(fleetReport.timestamp) << "</p>\n"
          << "    </div>\n"
          << "    <span class=\"badge\" style=\"background-color:" << badgeColor << ";\">" << verdictText << "</span>\n"
          << "  </div>\n\n";
@@ -744,9 +799,12 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
     html << "    <tr><td>4. DLL 接口与加载检查</td><td>导出接口/安全加载/异常保护</td><td>";
     if (!peRan) {
         html << "未执行一键预检</td><td class=\"warn\">N/A</td></tr>\n";
+    } else if (dllLoadAttempted == 0) {
+        html << "已跳过 " << dllLoadSkip << " 个 (Debug/SKIP)</td><td class=\"warn\">SKIP</td></tr>\n";
     } else {
-        const bool pass = missingExports == 0 && dllLoadPass == dllTotal;
-        html << "加载成功 " << dllLoadPass << "/" << dllTotal
+        const bool pass = missingExports == 0 && dllLoadPass == dllLoadAttempted;
+        html << "加载成功 " << dllLoadPass << "/" << dllLoadAttempted
+             << (dllLoadSkip > 0 ? ("（另跳过 " + std::to_string(dllLoadSkip) + " 个）") : std::string())
              << "，缺少接口 " << missingExports << " 个</td><td class=\""
              << statusCell(true, pass) << "</td></tr>\n";
     }
@@ -785,17 +843,19 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
          << "</td></tr>\n";
 
     html << "    <tr><td>8. 多型号并行</td><td>多路径头文件/DLL 按数量并发</td><td>"
-         << (multiModelRan ? fleetReport.multiModelReport.summary : "未执行")
+         << (multiModelRan ? EscapeHtml(fleetReport.multiModelReport.summary) : "未执行")
          << "</td><td class=\""
          << (!multiModelRan ? "warn\">N/A"
-            : (fleetReport.multiModelReport.verdict == "PASS" ? "pass\">PASS" : "fail\">FAIL"))
+            : (fleetReport.multiModelReport.verdict == "PASS" ? "pass\">PASS"
+               : (fleetReport.multiModelReport.verdict == "WARNING" ? "warn\">WARNING" : "fail\">FAIL")))
          << "</td></tr>\n";
 
     html << "    <tr><td>9. 多线程稳定性</td><td>并行多线程 UserMain</td><td>"
-         << (multiThreadRan ? fleetReport.multiThreadReport.summary : "未执行")
+         << (multiThreadRan ? EscapeHtml(fleetReport.multiThreadReport.summary) : "未执行")
          << "</td><td class=\""
          << (!multiThreadRan ? "warn\">N/A"
-            : (fleetReport.multiThreadReport.verdict == "PASS" ? "pass\">PASS" : "fail\">FAIL"))
+            : (fleetReport.multiThreadReport.verdict == "PASS" ? "pass\">PASS"
+               : (fleetReport.multiThreadReport.verdict == "WARNING" ? "warn\">WARNING" : "fail\">FAIL")))
          << "</td></tr>\n";
     html << "    <tr><td>10. 单线程多对象测试</td><td>逐对象基线/单线程交错/状态串扰</td><td>";
     if (!multiObjectRan) {
@@ -805,10 +865,17 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
                + " 个，Harness 已验证 " + std::to_string(multiObjectCompiled) + " 个，未执行"))
              << "</td><td class=\"warn\">N/A</td></tr>\n";
     } else {
-        html << multiObjectPassed << "/" << multiObjectTested
-             << " 个已执行型号通过</td><td class=\""
-             << statusCell(true, multiObjectPassed == multiObjectTested)
-             << "</td></tr>\n";
+        if (multiObjectTested > 0) {
+            html << "单型号 " << multiObjectPassed << "/" << multiObjectTested << " 通过";
+        }
+        if (fleetMoRan) {
+            if (multiObjectTested > 0) html << "；";
+            html << "跨型号交错 " << EscapeHtml(fleetMoTop.verdict);
+        }
+        const char* moCell = (multiObjectFailed > 0 || fleetMoFail)
+            ? "fail\">FAIL"
+            : ((multiObjectWarned > 0 || fleetMoWarn) ? "warn\">WARNING" : "pass\">PASS");
+        html << "</td><td class=\"" << moCell << "</td></tr>\n";
     }
     html
          << "  </table>\n\n";
@@ -831,16 +898,11 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
             releaseCls = (cap.releaseVerdict == "PASS" ? "pass"
                           : (cap.releaseVerdict == "WARN" ? "warn" : "fail"));
             debugCls = (cap.debugVerdict == "PASS" ? "pass" : "fail");
-            buildTip = cap.releaseSummary + "；" + cap.debugSummary;
-            for (char& ch : buildTip) {
-                if (ch == '"') ch = '\'';
-                if (ch == '<') ch = ' ';
-                if (ch == '>') ch = ' ';
-            }
+            buildTip = EscapeHtml(cap.releaseSummary + "；" + cap.debugSummary);
         }
         html << "    <tr><td>" << (mi + 1) << "</td>"
-             << "<td>" << (m.modelName.empty() ? "-" : m.modelName) << "</td>"
-             << "<td><code>" << m.packageDir << "</code></td>"
+             << "<td>" << EscapeHtml(m.modelName.empty() ? "-" : m.modelName) << "</td>"
+             << "<td><code>" << EscapeHtml(m.packageDir) << "</code></td>"
              << "<td class=\"" << releaseCls << "\" title=\"" << buildTip << "\">"
              << releaseCell << "</td>"
              << "<td class=\"" << debugCls << "\" title=\"" << buildTip << "\">"
@@ -860,8 +922,8 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
          << "  <table><tr><th>型号</th><th>头文件</th><th>编码</th><th>extern \"C\"</th><th>判定</th></tr>\n";
     for (const auto& m : fleetReport.modelReports) {
         for (const auto& header : m.headerReports) {
-            html << "  <tr><td>" << m.modelName << "</td><td><code>" << header.filePath
-                 << "</code></td><td>" << header.encoding << "</td><td>"
+            html << "  <tr><td>" << EscapeHtml(m.modelName) << "</td><td><code>" << EscapeHtml(header.filePath)
+                 << "</code></td><td>" << EscapeHtml(header.encoding) << "</td><td>"
                  << (header.hasExternC ? "有" : "无") << "</td><td class=\""
                  << (header.overallPass ? "pass\">PASS" : "fail\">FAIL") << "</td></tr>\n";
         }
@@ -875,7 +937,7 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
         std::string files;
         for (size_t i = 0; i < issue.files.size(); ++i) {
             if (i) files += "<br>";
-            files += issue.files[i];
+            files += EscapeHtml(issue.files[i]);
         }
         // 型号/级别是固定短标签，限制换行才能保持一列一个词；
         // 涉及文件与说明两列承担换行，避免被这两列挤压成竖排文字。
@@ -893,8 +955,8 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
          << "  <table><tr><th>型号</th><th>LIB 文件</th><th>架构</th><th>库类型</th><th>判定</th></tr>\n";
     for (const auto& m : fleetReport.modelReports) {
         for (const auto& lib : m.libReports) {
-            html << "  <tr><td>" << m.modelName << "</td><td><code>" << lib.filePath
-                 << "</code></td><td>" << lib.architecture << "</td><td>" << lib.libType
+            html << "  <tr><td>" << EscapeHtml(m.modelName) << "</td><td><code>" << EscapeHtml(lib.filePath)
+                 << "</code></td><td>" << EscapeHtml(lib.architecture) << "</td><td>" << EscapeHtml(lib.libType)
                  << "</td><td class=\"" << (lib.overallPass ? "pass\">PASS" : "fail\">FAIL")
                  << "</td></tr>\n";
         }
@@ -907,17 +969,17 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
     for (size_t i = 0; i < fleetReport.modelReports.size(); ++i) {
         const auto& m = fleetReport.modelReports[i];
         html << "  <div class=\"model-section\">\n"
-             << "    <h3>型号: " << (m.modelName.empty() ? "(未命名)" : m.modelName) << "</h3>\n"
-             << "    <p>路径: <code>" << m.packageDir << "</code></p>\n";
+             << "    <h3>型号: " << EscapeHtml(m.modelName.empty() ? "(未命名)" : m.modelName) << "</h3>\n"
+             << "    <p>路径: <code>" << EscapeHtml(m.packageDir) << "</code></p>\n";
 
         if (m.dllReports.empty()) {
             html << "    <p class=\"warn\">该型号包内未发现 DLL</p>\n";
         }
         for (const auto& d : m.dllReports) {
             html << "    <div class=\"card\">\n"
-                 << "      <p><b>DLL:</b> <code>" << d.dllPath << "</code> [" << d.buildConfig << "]</p>\n"
-                 << "      <p>架构: " << d.peReport.architecture
-                 << " | CRT: " << d.peReport.crtLinkage
+                 << "      <p><b>DLL:</b> <code>" << EscapeHtml(d.dllPath) << "</code> [" << EscapeHtml(d.buildConfig) << "]</p>\n"
+                 << "      <p>架构: " << EscapeHtml(d.peReport.architecture)
+                 << " | CRT: " << EscapeHtml(d.peReport.crtLinkage)
                  << " | 文件检查: <span class=\""
                  << (d.peReport.overallPass ? "pass\">PASS" : "fail\">FAIL") << "</span></p>\n";
 
@@ -939,15 +1001,16 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
     html << "  <h2>7. DLL 接口与加载检查</h2>\n";
     for (const auto& m : fleetReport.modelReports) {
         html << "  <div class=\"model-section\">\n"
-             << "    <h3>型号: " << (m.modelName.empty() ? "(未命名)" : m.modelName) << "</h3>\n";
+             << "    <h3>型号: " << EscapeHtml(m.modelName.empty() ? "(未命名)" : m.modelName) << "</h3>\n";
         if (m.dllReports.empty()) {
             html << "    <p class=\"warn\">该型号包内未发现 DLL</p>\n";
         }
         for (const auto& d : m.dllReports) {
+            const bool dSkipped = IsLoadSkipped(d.loadReport);
             html << "    <div class=\"card\">\n"
-                 << "      <p><b>DLL:</b> <code>" << d.dllPath << "</code></p>\n"
+                 << "      <p><b>DLL:</b> <code>" << EscapeHtml(d.dllPath) << "</code></p>\n"
                  << "      <p>加载: <span class=\""
-                 << (d.loadReport.isLoaded ? "pass\">PASS" : "fail\">FAIL")
+                 << (dSkipped ? "warn\">SKIP" : ((d.loadReport.isLoaded && d.loadReport.missingSymbolCount == 0) ? "pass\">PASS" : "fail\">FAIL"))
                  << "</span> | 已绑定接口: " << d.loadReport.boundSymbolCount
                  << " | 缺失接口: " << d.loadReport.missingSymbolCount << "</p>\n"
                  << "      <table><tr><th>导出函数</th><th>Ordinal</th></tr>\n";
@@ -997,7 +1060,7 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
              << "    <p><b>判定:</b> <span class=\""
              << (cr.verdict == "PASS" ? "pass" : (cr.verdict == "WARNING" ? "warn" : "fail"))
              << "\">" << cr.verdict << "</span></p>\n"
-             << "    <p>" << cr.summary << "</p>\n";
+             << "    <p>" << EscapeHtml(cr.summary) << "</p>\n";
         if (!cr.threadResults.empty()) {
             const bool isMultiModel = (cr.mode == ConcurrencyTestMode::MultiModel);
             html << "  </div>\n  <table>\n    <tr><th>"
@@ -1006,11 +1069,11 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
             for (const auto& tr : cr.threadResults) {
                 html << "    <tr><td>";
                 if (isMultiModel) {
-                    html << tr.modelName << "[" << tr.instanceId << "]";
+                    html << EscapeHtml(tr.modelName) << "[" << tr.instanceId << "]";
                 } else {
                     html << "#" << tr.threadId;
                 }
-                html << "</td><td>" << tr.randomSummary
+                html << "</td><td>" << EscapeHtml(tr.randomSummary)
                      << "</td><td>" << tr.userReturnCode
                      << "</td><td>";
                 if (tr.exceptionOccurred) {
@@ -1045,18 +1108,18 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
         html << "  <div class=\"card\"><p class=\"warn\">未完成多对象接口映射</p></div>\n";
     }
     for (const auto& model : fleetReport.multiObjectReports) {
-        html << "  <div class=\"model-section\"><h3>型号: " << model.modelName << "</h3>\n";
+        html << "  <div class=\"model-section\"><h3>型号: " << EscapeHtml(model.modelName) << "</h3>\n";
         if (model.configured) {
             const auto& mapping = model.mappingProfile;
             html << "    <div class=\"card\"><p><b>DLL:</b> <code>"
-                 << mapping.dllPath << "</code></p><p><b>头文件:</b> <code>"
-                 << mapping.headerPath << "</code></p><p><b>生命周期映射:</b> "
-                 << mapping.createFunction.functionName << " → "
-                 << mapping.initFunction.functionName << " → "
-                 << mapping.stepFunction.functionName << " → "
-                 << mapping.destroyFunction.functionName
-                 << "</p><p><b>输出字段:</b> lat=" << mapping.latitudeField
-                 << "，lon=" << mapping.longitudeField
+                 << EscapeHtml(mapping.dllPath) << "</code></p><p><b>头文件:</b> <code>"
+                 << EscapeHtml(mapping.headerPath) << "</code></p><p><b>生命周期映射:</b> "
+                 << EscapeHtml(mapping.createFunction.functionName) << " → "
+                 << EscapeHtml(mapping.initFunction.functionName) << " → "
+                 << EscapeHtml(mapping.stepFunction.functionName) << " → "
+                 << EscapeHtml(mapping.destroyFunction.functionName)
+                 << "</p><p><b>输出字段:</b> lat=" << EscapeHtml(mapping.latitudeField)
+                 << "，lon=" << EscapeHtml(mapping.longitudeField)
                  << " | ABI 验证: " << (mapping.abiValidated ? "PASS" : "N/A")
                  << "</p></div>\n";
         }
@@ -1071,8 +1134,8 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
                  << " | 容差: " << PlainDecimal(report.tolerance)
                  << " | 最大单帧: " << PlainDecimal(report.maxFrameTimeMs) << " ms"
                  << " | 内存变化: " << PlainDecimal(report.memoryDeltaMB) << " MB</p>\n"
-                 << "    <p class=\"" << (report.verdict == "PASS" ? "pass" : "fail")
-                 << "\">" << report.verdict << " — " << report.summary << "</p>\n"
+                 << "    <p class=\"" << (report.verdict == "PASS" ? "pass" : (report.verdict == "WARNING" ? "warn" : "fail"))
+                 << "\">" << EscapeHtml(report.verdict) << " — " << EscapeHtml(report.summary) << "</p>\n"
                  << "    <table><tr><th>对象</th><th>基线点</th><th>交错点</th>"
                  << "<th>最大偏差</th><th>返回码(基线/交错)</th><th>SEH/异常位置</th><th>说明</th></tr>\n";
             for (const auto& object : report.objectResults) {
@@ -1083,7 +1146,7 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
                      << object.baselineReturnCode << " / " << object.interleavedReturnCode
                      << "</td><td class=\"" << (object.exceptionOccurred ? "fail" : "pass")
                      << "\">" << (object.exceptionOccurred
-                         ? ("0x" + std::to_string(object.exceptionCode)
+                         ? (FormatHexCode(object.exceptionCode)
                             + " step=" + std::to_string(object.faultStep))
                          : "无")
                      << "</td><td>" << EscapeHtml(object.detail) << "</td></tr>\n";
@@ -1107,19 +1170,23 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
                  << " | 容差: " << PlainDecimal(fleetMo.tolerance)
                  << " | 最大单帧: " << PlainDecimal(fleetMo.maxFrameTimeMs) << " ms"
                  << " | 内存变化: " << PlainDecimal(fleetMo.memoryDeltaMB) << " MB</p>\n"
-                 << "  <p class=\"" << (fleetMo.verdict == "PASS" ? "pass" : "fail")
-                 << "\">" << fleetMo.verdict << " — " << fleetMo.summary << "</p>\n"
+                 << "  <p class=\"" << (fleetMo.verdict == "PASS" ? "pass" : (fleetMo.verdict == "WARNING" ? "warn" : "fail"))
+                 << "\">" << EscapeHtml(fleetMo.verdict) << " — " << EscapeHtml(fleetMo.summary) << "</p>\n"
                  << "  <table><tr><th>全局对象</th><th>型号</th><th>局部对象</th>"
                  << "<th>基线点</th><th>交错点</th><th>最大偏差</th>"
-                 << "<th>返回码(基线/交错)</th><th>说明</th></tr>\n";
+                 << "<th>返回码(基线/交错)</th><th>SEH/异常</th><th>说明</th></tr>\n";
             for (const auto& object : fleetMo.objectResults) {
                 const auto& d = object.detail;
                 html << "  <tr><td>#" << object.globalObjectId << "</td><td>"
-                     << object.modelName << "</td><td>#" << object.localObjectId
+                     << EscapeHtml(object.modelName) << "</td><td>#" << object.localObjectId
                      << "</td><td>" << d.baselineTrajectory.size() << "</td><td>"
                      << d.interleavedTrajectory.size() << "</td><td>"
                      << PlainDecimal(d.maxPositionDeviation) << "</td><td>"
                      << d.baselineReturnCode << " / " << d.interleavedReturnCode
+                     << "</td><td class=\"" << (d.exceptionOccurred ? "fail" : "pass")
+                     << "\">" << (d.exceptionOccurred
+                         ? (FormatHexCode(d.exceptionCode) + " step=" + std::to_string(d.faultStep))
+                         : "无")
                      << "</td><td>" << EscapeHtml(d.detail) << "</td></tr>\n";
             }
             html << "  </table></div>\n";
@@ -1131,7 +1198,7 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
          << "  <div class=\"log-box\">\n";
     bool anyLog = false;
     for (const auto& m : fleetReport.modelReports) {
-        const std::string tag = m.modelName.empty() ? "Model" : m.modelName;
+        const std::string tag = EscapeHtml(m.modelName.empty() ? "Model" : m.modelName);
         for (const auto& hRep : m.headerReports) {
             for (const auto& logMsg : hRep.logMessages) {
                 html << "    <div>[" << tag << "/Header] " << EscapeHtml(logMsg) << "</div>\n";
@@ -1173,10 +1240,14 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
     }
     for (const auto& model : fleetReport.multiObjectReports) {
         for (const auto& logMsg : model.report.logMessages) {
-            html << "    <div>[" << model.modelName << "/MultiObject] "
+            html << "    <div>[" << EscapeHtml(model.modelName) << "/MultiObject] "
                  << EscapeHtml(logMsg) << "</div>\n";
             anyLog = true;
         }
+    }
+    for (const auto& logMsg : fleetReport.fleetMultiObjectReport.logMessages) {
+        html << "    <div>[FleetMultiObject] " << EscapeHtml(logMsg) << "</div>\n";
+        anyLog = true;
     }
     if (!fleetReport.perfReport.exceptionLog.empty()) {
         html << "    <div class=\"fail\">[Perf] " << EscapeHtml(fleetReport.perfReport.exceptionLog) << "</div>\n";
@@ -1198,21 +1269,27 @@ bool ReportGenerator::SaveFleetReportToFile(const FleetSessionReport& fleetRepor
 bool ReportGenerator::ExportHtmlToPdf(const std::string& htmlContent, const std::string& pdfPath) {
     if (htmlContent.empty() || pdfPath.empty()) return false;
 
-    QString qPdfPath = QString::fromUtf8(pdfPath.c_str(), static_cast<int>(pdfPath.size()));
-    QFileInfo fi(qPdfPath);
-    QDir().mkpath(fi.absolutePath());
+    const QString qPdfPath = QString::fromUtf8(pdfPath.c_str(), static_cast<int>(pdfPath.size()));
+    const QFileInfo fi(qPdfPath);
+    if (!QDir().mkpath(fi.absolutePath())) return false;
 
-    QPrinter printer(QPrinter::HighResolution);
-    printer.setOutputFormat(QPrinter::PdfFormat);
-    printer.setOutputFileName(qPdfPath);
-    printer.setPageSize(QPrinter::A4);
-    printer.setOrientation(QPrinter::Portrait);
-    printer.setPageMargins(12, 12, 12, 12, QPrinter::Millimeter);
+    QSaveFile saveFile(qPdfPath);
+    if (!saveFile.open(QIODevice::WriteOnly)) return false;
+
+    QPdfWriter writer(&saveFile);
+    writer.setResolution(300);
+    writer.setPageLayout(QPageLayout(
+        QPageSize(QPageSize::A4),
+        QPageLayout::Portrait,
+        QMarginsF(12, 12, 12, 12),
+        QPageLayout::Millimeter));
 
     QTextDocument doc;
     doc.setHtml(QString::fromUtf8(htmlContent.c_str(), static_cast<int>(htmlContent.size())));
-    doc.print(&printer);
-    return fi.exists() || QFileInfo::exists(qPdfPath);
+    doc.print(&writer);
+
+    if (!saveFile.commit()) return false;
+    return QFileInfo(qPdfPath).size() > 0;
 }
 
 bool ReportGenerator::SaveReportToPdf(const CombinedPrecheckReport& report, const std::string& outputPath) {

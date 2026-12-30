@@ -1,5 +1,5 @@
-import QtQuick 2.11
-import QtQuick.Controls 2.4
+import QtQuick 2.14
+import QtQuick.Controls 2.14
 
 // 全应用统一的按钮外观：
 //   secondary（默认）：白底 + 青绿描边 + 青绿文字
@@ -9,6 +9,8 @@ Button {
     id: control
 
     property string variant: "secondary"
+    focusPolicy: Qt.ClickFocus
+    onPressed: forceActiveFocus()
 
     readonly property color accentColor: variant === "primary" ? "#12857c"
                                         : (variant === "success" ? "#1a9c5b"

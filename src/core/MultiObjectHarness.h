@@ -90,6 +90,7 @@ private:
     typedef double (*FnGetMetric)();
     typedef int (*FnMoPoolPrepare)(const double*, int, const int*, int, int, double);
     typedef void* (*FnMoPoolCreate)(int);
+    typedef void* (*FnMoPoolCreateEx)(int, unsigned long*);
     typedef int (*FnMoPoolInit)(void*, int, unsigned long*);
     typedef int (*FnMoPoolStep)(void*, int, int, double*, double*, unsigned long*);
     typedef void (*FnMoPoolDestroy)(void*, int, unsigned long*);
@@ -104,6 +105,7 @@ private:
     FnGetMetric m_pfnGetMaxFrameMs = nullptr;
     FnMoPoolPrepare m_pfnMoPoolPrepare = nullptr;
     FnMoPoolCreate m_pfnMoPoolCreate = nullptr;
+    FnMoPoolCreateEx m_pfnMoPoolCreateEx = nullptr;
     FnMoPoolInit m_pfnMoPoolInit = nullptr;
     FnMoPoolStep m_pfnMoPoolStep = nullptr;
     FnMoPoolDestroy m_pfnMoPoolDestroy = nullptr;

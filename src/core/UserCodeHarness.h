@@ -121,11 +121,14 @@ private:
     // Export: int RunUserTest(const double* dvals, int nd, const int* ivals, int ni,
     //                         int stepCount, double dt);
     typedef int (*FnRunUserTest)(const double*, int, const int*, int, int, double, double*, double*, double*);
+    typedef int (*FnRunUserTestEx)(const double*, int, const int*, int, int, double,
+                                   double*, double*, double*, unsigned long*);
     typedef void (*FnSetTrajectoryCapture)(int);
     typedef int (*FnGetTrajectoryCount)();
     typedef int (*FnGetTrajectoryPoint)(int, double*, double*);
 
     FnRunUserTest m_pfnRun = nullptr;
+    FnRunUserTestEx m_pfnRunEx = nullptr;
     FnSetTrajectoryCapture m_pfnSetTraj = nullptr;
     FnGetTrajectoryCount m_pfnGetTrajCount = nullptr;
     FnGetTrajectoryPoint m_pfnGetTrajPoint = nullptr;

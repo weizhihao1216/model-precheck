@@ -1,8 +1,8 @@
-import QtQuick 2.11
-import QtQuick.Window 2.11
-import QtQuick.Controls 2.4
-import QtQuick.Layouts 1.11
-import QtCharts 2.2
+import QtQuick 2.14
+import QtQuick.Window 2.14
+import QtQuick.Controls 2.14
+import QtQuick.Layouts 1.14
+import QtCharts 2.3
 import "NumberFormat.js" as NumberFormat
 
 ApplicationWindow {
@@ -21,7 +21,7 @@ ApplicationWindow {
     // 弹出层可用高度（排除窗口顶部 Header 高度，避免弹窗在小屏/缩放下底部溢出屏幕）
     readonly property real overlayAvailableHeight: height - (header ? header.height : 0)
 
-    onClosing: function(close) {
+    onClosing: {
         if (appController.precheckRunning || appController.compileBusy
                 || appController.specialtyBusy || appController.multiObjectBusy)
             close.accepted = false
@@ -41,7 +41,7 @@ ApplicationWindow {
     readonly property color line: "#dce4ec"
     readonly property color panel: "#ffffff"
 
-    // 导航侧边栏自适应宽度：在有效逻辑宽度受限(如Qt 5.11高分屏缩放或低分屏)时紧凑化，把空间让给中央工作区
+    // 导航侧边栏自适应宽度：在有效逻辑宽度受限时紧凑化，把空间让给中央工作区
     readonly property int navSidebarWidth: window.width < 1350 ? 160 : (window.width < 1500 ? 185 : 210)
 
     // 日志着色：失败/异常 → 红，警告 → 黄，成功/通过 → 绿，其余为常规深灰。
@@ -1133,13 +1133,6 @@ ApplicationWindow {
                             font.pixelSize: 12
                         }
                         AppButton {
-                            visible: false
-                            text: qsTr("高级设置")
-                            implicitWidth: 104
-                            implicitHeight: 38
-                            onClicked: appController.openWorkspace()
-                        }
-                        AppButton {
                             text: qsTr("恢复推荐值")
                             implicitWidth: 116
                             implicitHeight: 38
@@ -1720,6 +1713,20 @@ ApplicationWindow {
             selectedIndexes = choices
             if (!multiSelection && appController.selectedModelIndex < 0 && rows.length > 0)
                 appController.selectModel(rows[0].index)
+            dialogPerfStepsBox.value = appController.perfSteps
+            var hzOptions = [20, 50, 100, 200]
+            var bestHzIdx = 0
+            var bestDiff = Math.abs(hzOptions[0] - appController.perfHz)
+            for (var h = 1; h < hzOptions.length; ++h) {
+                var diff = Math.abs(hzOptions[h] - appController.perfHz)
+                if (diff < bestDiff) {
+                    bestDiff = diff
+                    bestHzIdx = h
+                }
+            }
+            dialogPerfHzBox.currentIndex = bestHzIdx
+            dialogMemCapBox.value = appController.perfMemCapMB
+            dialogThreadsBox.value = appController.threadCount
         }
         function toggleModel(modelIndex, checked) {
             var next = selectedIndexes.slice(0)
@@ -1911,7 +1918,6 @@ ApplicationWindow {
                                     editable: true
                                     implicitWidth: 122
                                     implicitHeight: 32
-                                    value: appController.perfSteps
                                 }
                             }
                             ColumnLayout {
@@ -1923,8 +1929,6 @@ ApplicationWindow {
                                     implicitWidth: 118
                                     implicitHeight: 32
                                     model: ["20 Hz", "50 Hz", "100 Hz", "200 Hz"]
-                                    currentIndex: Math.max(0, [20, 50, 100, 200]
-                                                           .indexOf(Math.round(appController.perfHz)))
                                 }
                             }
                             ColumnLayout {
@@ -1939,7 +1943,6 @@ ApplicationWindow {
                                     editable: true
                                     implicitWidth: 122
                                     implicitHeight: 32
-                                    value: appController.perfMemCapMB
                                 }
                             }
                             ColumnLayout {
@@ -1953,7 +1956,6 @@ ApplicationWindow {
                                     editable: true
                                     implicitWidth: 122
                                     implicitHeight: 32
-                                    value: appController.threadCount
                                 }
                             }
                             Item { Layout.fillWidth: true }
@@ -2129,11 +2131,13 @@ ApplicationWindow {
                                          ? specialtyTestDialog.selectedIndexes.length >= 2
                                          : appController.selectedModelIndex >= 0)
                             onClicked: {
-                                appController.saveRuntimeSettings(
-                                    dialogPerfStepsBox.value,
-                                    [20, 50, 100, 200][dialogPerfHzBox.currentIndex],
-                                    dialogMemCapBox.value,
-                                    dialogThreadsBox.value)
+                                if (specialtyTestDialog.testType === 0 || specialtyTestDialog.testType === 2) {
+                                    appController.saveRuntimeSettings(
+                                        dialogPerfStepsBox.value,
+                                        [20, 50, 100, 200][dialogPerfHzBox.currentIndex],
+                                        dialogMemCapBox.value,
+                                        dialogThreadsBox.value)
+                                }
                                 specialtyTestDialog.runStarted = true
                                 if (specialtyTestDialog.testType === 0) appController.runSelectedPerformanceTest()
                                 else if (specialtyTestDialog.testType === 1) appController.runSelectedTrajectoryTest()
@@ -2150,6 +2154,7 @@ ApplicationWindow {
 
     Popup {
         id: configurationPopup
+        property int lastSyncedModelIndex: -1
         x: window.navSidebarWidth
         y: 0
         width: window.width - x
@@ -2230,26 +2235,6 @@ ApplicationWindow {
                             radius: 6
                             color: parent.hovered ? window.tealPale : "white"
                             border.color: "#78cfc7"
-                        }
-                    }
-                    AppButton {
-                        visible: false
-                        text: qsTr("打开高级工作区")
-                        implicitWidth: 132
-                        implicitHeight: 36
-                        onClicked: appController.openModel(appController.selectedModelIndex)
-                        contentItem: Text {
-                            text: parent.text
-                            color: window.ink
-                            font.pixelSize: 12
-                            font.weight: Font.DemiBold
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
-                        }
-                        background: Rectangle {
-                            radius: 6
-                            color: parent.hovered ? "#f5f8fb" : "white"
-                            border.color: "#bdcad7"
                         }
                     }
                 }
@@ -2707,6 +2692,13 @@ ApplicationWindow {
 
                                 ListModel { id: completionModel }
 
+                                Timer {
+                                    id: completionDebounceTimer
+                                    interval: 100
+                                    repeat: false
+                                    onTriggered: codeEditorFrame.refreshCompletion()
+                                }
+
                                 RowLayout {
                                     anchors.fill: parent
                                     spacing: 0
@@ -2743,7 +2735,6 @@ ApplicationWindow {
                                         ScrollBar.vertical.policy: ScrollBar.AsNeeded
                                         TextArea {
                                             id: codeEditor
-                                            text: appController.selectedUserMain
                                             enabled: appController.selectedModelIndex >= 0
                                             selectByMouse: true
                                             persistentSelection: true
@@ -2788,9 +2779,14 @@ ApplicationWindow {
                                                     event.accepted = true
                                                 }
                                             }
-                                            onCursorPositionChanged: codeEditorFrame.refreshCompletion()
-                                            onTextChanged: codeEditorFrame.refreshCompletion()
-                                            onActiveFocusChanged: if (!activeFocus) completionModel.clear()
+                                            onCursorPositionChanged: completionDebounceTimer.restart()
+                                            onTextChanged: completionDebounceTimer.restart()
+                                            onActiveFocusChanged: {
+                                                if (!activeFocus) {
+                                                    completionDebounceTimer.stop()
+                                                    completionModel.clear()
+                                                }
+                                            }
                                             Component.onCompleted:
                                                 appController.attachCppHighlighter(codeEditor.textDocument)
                                             background: Rectangle {
@@ -3428,6 +3424,7 @@ ApplicationWindow {
             if (appController.selectedModelIndex < 0 && appController.modelCount > 0)
                 appController.selectModel(0)
             codeEditor.text = appController.selectedUserMain
+            configurationPopup.lastSyncedModelIndex = appController.selectedModelIndex
             runtimeStepsBox.value = appController.selectedMultiObjectSteps
             runtimeDtField.text = String(appController.selectedMultiObjectDt)
         }
@@ -3435,9 +3432,11 @@ ApplicationWindow {
         Connections {
             target: appController
             onModelDetailsChanged: {
-                if (codeScroll && codeScroll.contentItem) {
-                    codeScroll.contentItem.contentY = 0
-                    codeScroll.contentItem.contentX = 0
+                if (appController.selectedModelIndex !== configurationPopup.lastSyncedModelIndex) {
+                    if (codeScroll && codeScroll.contentItem) {
+                        codeScroll.contentItem.contentY = 0
+                        codeScroll.contentItem.contentX = 0
+                    }
                 }
             }
         }
@@ -3808,7 +3807,10 @@ ApplicationWindow {
                                     textRole: "name"
                                     onActivated: {
                                         var row = appController.models[currentIndex]
-                                        if (row) appController.selectModel(row.index)
+                                        if (row) {
+                                            appController.selectModel(row.index)
+                                            multiObjectPopup.loadValues()
+                                        }
                                     }
                                 }
                             }
@@ -3885,6 +3887,7 @@ ApplicationWindow {
                             clip: true
                             ObjectResultPanel {
                                 id: singleResultPanel
+                                compact: window.height < 750
                                 anchors.fill: parent
                                 anchors.margins: window.height < 750 ? 8 : 12
                                 trajectorySeries: appController.multiObjectResultIsFleet
@@ -4070,6 +4073,7 @@ ApplicationWindow {
                             clip: true
                             ObjectResultPanel {
                                 id: fleetResultPanel
+                                compact: window.height < 750
                                 anchors.fill: parent
                                 anchors.margins: window.height < 750 ? 8 : 12
                                 trajectorySeries: appController.multiObjectResultIsFleet
@@ -5129,7 +5133,8 @@ ApplicationWindow {
                     }
 
                     Rectangle {
-                        visible: appController.resultHeaderConflicts.issues !== undefined
+                        visible: resultsPopup.showsHeaderConflict(resultsPopup.expandedResultName)
+                                 && appController.resultHeaderConflicts.issues !== undefined
                         Layout.fillWidth: true
                         Layout.preferredHeight: 88
                         radius: 8
@@ -6228,7 +6233,7 @@ ApplicationWindow {
         id: performanceDetailPopup
         property string modelName: ""
         property string mode: "combined"
-        property var detail: ({ "perfSamples": [], "trajectory": [] })
+        property var detail: ({ "name": "", "configuration": "", "perfVerdict": "", "perfSamples": [], "trajectory": [], "trajectoryMessages": [] })
         property int paintRevision: 0
         // 兼容历史会话中保存的旧文案（角度 / 弧度）
         readonly property string trajectoryUnitLabel: {
@@ -6258,8 +6263,8 @@ ApplicationWindow {
                               ? qsTr("运行轨迹 · %1")
                               : qsTr("性能 · 内存 · 轨迹 · %1"))))
                        .arg(performanceDetailPopup.modelName)
-                subtitle: performanceDetailPopup.detail.name + " · "
-                          + performanceDetailPopup.detail.configuration
+                subtitle: (performanceDetailPopup.detail.name || "") + " · "
+                          + (performanceDetailPopup.detail.configuration || "")
                 badge: Component {
                     Rectangle {
                         implicitWidth: perfVerdictText.implicitWidth + 22
@@ -6270,9 +6275,9 @@ ApplicationWindow {
                         Text {
                             id: perfVerdictText
                             anchors.centerIn: parent
-                            text: performanceDetailPopup.detail.perfVerdict.length > 0
+                            text: String(performanceDetailPopup.detail.perfVerdict || "").length > 0
                                   ? (performanceDetailPopup.detail.perfVerdict === "PASS"
-                                     ? "✓  PASS" : performanceDetailPopup.detail.perfVerdict)
+                                     ? "✓  PASS" : String(performanceDetailPopup.detail.perfVerdict))
                                   : qsTr("未执行性能测试")
                             color: "white"
                             font.pixelSize: 11
@@ -6407,17 +6412,20 @@ ApplicationWindow {
                                 property var chartDetail: performanceDetailPopup.detail
                                 property int popupPaintRevision: performanceDetailPopup.paintRevision
                                 function rebuildSeries() {
+                                    if (!performanceDetailPopup.opened)
+                                        return
                                     detailLineSeries.clear()
                                     var sampled = chartType === "perf" || chartType === "memory"
                                     var raw = sampled ? (chartDetail.perfSamples || [])
                                                       : (chartDetail.trajectory || [])
                                     if (!raw || raw.length === 0)
                                         return
+                                    var step = Math.max(1, Math.ceil(raw.length / 1000))
                                     var minX = Number.POSITIVE_INFINITY
                                     var maxX = Number.NEGATIVE_INFINITY
                                     var minY = Number.POSITIVE_INFINITY
                                     var maxY = Number.NEGATIVE_INFINITY
-                                    for (var i = 0; i < raw.length; ++i) {
+                                    for (var i = 0; i < raw.length; i += step) {
                                         var xValue = Number(sampled ? raw[i].step : raw[i].x)
                                         var yValue = Number(chartType === "memory" ? raw[i].memoryMB
                                                                                    : (sampled ? raw[i].timeMs : raw[i].y))
@@ -6428,6 +6436,19 @@ ApplicationWindow {
                                         maxX = Math.max(maxX, xValue)
                                         minY = Math.min(minY, yValue)
                                         maxY = Math.max(maxY, yValue)
+                                    }
+                                    if (step > 1 && (raw.length - 1) % step !== 0) {
+                                        var last = raw[raw.length - 1]
+                                        var lx = Number(sampled ? last.step : last.x)
+                                        var ly = Number(chartType === "memory" ? last.memoryMB
+                                                                               : (sampled ? last.timeMs : last.y))
+                                        if (isFinite(lx) && isFinite(ly)) {
+                                            detailLineSeries.append(lx, ly)
+                                            minX = Math.min(minX, lx)
+                                            maxX = Math.max(maxX, lx)
+                                            minY = Math.min(minY, ly)
+                                            maxY = Math.max(maxY, ly)
+                                        }
                                     }
                                     if (detailLineSeries.count === 0)
                                         return
@@ -6492,7 +6513,7 @@ ApplicationWindow {
                                     color: detailChartView.chartType === "perf" ? window.teal
                                            : (detailChartView.chartType === "memory" ? "#e39a16" : "#3b82f6")
                                     width: 2
-                                    pointsVisible: true
+                                    pointsVisible: detailLineSeries.count <= 120
                                 }
                                 Text {
                                     anchors.centerIn: parent
@@ -6513,8 +6534,8 @@ ApplicationWindow {
                                     Layout.minimumWidth: 200
                                     Layout.fillHeight: true
                                     singleTrajectory: true
-                                    series: [{ "objectId": 0, "baseline": false,
-                                               "points": performanceDetailPopup.detail.trajectory || [] }]
+                                    series: visible ? [{ "objectId": 0, "baseline": false,
+                                                         "points": performanceDetailPopup.detail.trajectory || [] }] : []
                                 }
                             }
                         }
@@ -7471,8 +7492,8 @@ ApplicationWindow {
     Dialog {
         id: removeModelDialog
         modal: true
-        x: (parent.width - width) / 2
-        y: (parent.height - height) / 2
+        x: parent ? Math.round((parent.width - width) / 2) : 0
+        y: parent ? Math.round((parent.height - height) / 2) : 0
         title: qsTr("删除型号")
         standardButtons: Dialog.Yes | Dialog.No
         closePolicy: Popup.CloseOnEscape
@@ -7602,8 +7623,13 @@ ApplicationWindow {
     Connections {
         target: appController
         onModelDetailsChanged: {
-            if (!codeEditor.activeFocus)
+            if (appController.selectedModelIndex !== configurationPopup.lastSyncedModelIndex) {
                 codeEditor.text = appController.selectedUserMain
+                configurationPopup.lastSyncedModelIndex = appController.selectedModelIndex
+            } else if (!codeEditor.activeFocus && codeEditor.text.length === 0
+                       && appController.selectedUserMain.length > 0) {
+                codeEditor.text = appController.selectedUserMain
+            }
             if (!runtimeDtField.activeFocus)
                 runtimeDtField.text = String(appController.selectedMultiObjectDt)
             runtimeStepsBox.value = appController.selectedMultiObjectSteps

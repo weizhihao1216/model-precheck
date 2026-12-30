@@ -3,6 +3,8 @@
 
 #include <QObject>
 #include <QMetaType>
+#include <atomic>
+#include <memory>
 #include <vector>
 #include <string>
 #include "UserCodeHarness.h"
@@ -45,8 +47,11 @@ class PerfProfilerWorker : public QObject {
 public:
     /** maxMemoryDeltaMB: abort when Working Set growth exceeds this (MB). <=0 means no limit. */
     PerfProfilerWorker(UserCodeHarness* harness, int totalRuns, double targetHz,
-                       uint32_t randomSeed = 1, double maxMemoryDeltaMB = 256.0);
+                       uint32_t randomSeed = 1, double maxMemoryDeltaMB = 256.0,
+                       std::shared_ptr<std::atomic<bool>> cancelFlag = nullptr);
     ~PerfProfilerWorker();
+
+    void setCancelFlag(std::shared_ptr<std::atomic<bool>> flag) { m_cancelFlag = std::move(flag); }
 
 public slots:
     void process();
@@ -63,6 +68,7 @@ private:
     double m_targetHz;
     uint32_t m_randomSeed;
     double m_maxMemoryDeltaMB;
+    std::shared_ptr<std::atomic<bool>> m_cancelFlag;
 };
 
 #endif // PERF_PROFILER_H

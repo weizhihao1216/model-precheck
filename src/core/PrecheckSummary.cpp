@@ -236,8 +236,8 @@ PrecheckSummaryBoard PrecheckSummary::BuildFromFleet(const FleetSessionReport& f
         libTotal += static_cast<int>(model.libReports.size());
         libPass += model.passedLibCount;
         dllTotal += static_cast<int>(model.dllReports.size());
-        dllPePass += model.passedDllCount;
         for (const auto& d : model.dllReports) {
+            if (d.peReport.overallPass) ++dllPePass;
             missingDeps += d.peReport.missingDependencyCount;
         }
     }
@@ -254,6 +254,10 @@ PrecheckSummaryBoard PrecheckSummary::BuildFromFleet(const FleetSessionReport& f
             item.state = TestItemState::Fail;
             item.reason = buildReason + "。存在型号缺少 Release DLL。";
             item.consequence = "无法完成 Release 集成加载与链接";
+        } else if (anyDebugFail && !allReleaseOk) {
+            item.state = TestItemState::Warn;
+            item.reason = buildReason + "。Release 缺少 .lib，且 Debug 产物不完整。";
+            item.consequence = "链接 Release 导入库可能报错，且无法编译 Debug 版本（工程切 Debug 会链接失败）";
         } else if (anyDebugFail) {
             item.state = TestItemState::Warn;
             item.reason = buildReason + "。Release 可用，但 Debug 产物不完整。";
@@ -300,17 +304,19 @@ PrecheckSummaryBoard PrecheckSummary::BuildFromFleet(const FleetSessionReport& f
             item.state = TestItemState::NotRun;
             item.reason = "尚未执行检测";
             item.consequence = "多型号合库时的类型冲突风险未知";
+        } else if (!conflict.overallPass) {
+            item.state = TestItemState::Fail;
+            item.reason = (fleet.modelReports.size() < 2)
+                ? "单型号头文件内部存在冲突（重名类型 / ODR / 命名空间污染）"
+                : "发现跨型号头文件冲突（重名类型 / ODR / 命名空间污染）";
+            item.consequence = "合进同一进程后可能编译失败、偶发崩溃或数据错乱";
         } else if (fleet.modelReports.size() < 2) {
             item.state = TestItemState::Skipped;
             item.reason = "仅 1 个型号，无需跨型号冲突检测";
             item.consequence = "暂无跨型号冲突风险";
-        } else if (conflict.overallPass) {
+        } else {
             item.state = TestItemState::Pass;
             item.reason = "未发现跨型号类型/ODR/命名空间冲突";
-        } else {
-            item.state = TestItemState::Fail;
-            item.reason = "发现跨型号头文件冲突（重名类型 / ODR / 命名空间污染）";
-            item.consequence = "多型号合进同一进程后可能偶发崩溃或数据错乱";
         }
         pushItem(board, item);
     }
@@ -368,6 +374,7 @@ PrecheckSummaryBoard PrecheckSummary::BuildFromFleet(const FleetSessionReport& f
         int loadAttempted = 0;
         int loadPass = 0;
         int loadSkip = 0;
+        int missingExports = 0;
         for (const auto& model : fleet.modelReports) {
             for (const auto& d : model.dllReports) {
                 const bool skipped = !d.loadReport.isLoaded
@@ -378,7 +385,8 @@ PrecheckSummaryBoard PrecheckSummary::BuildFromFleet(const FleetSessionReport& f
                     continue;
                 }
                 ++loadAttempted;
-                if (d.loadReport.isLoaded) ++loadPass;
+                missingExports += d.loadReport.missingSymbolCount;
+                if (d.loadReport.isLoaded && d.loadReport.missingSymbolCount == 0) ++loadPass;
             }
         }
         if (!anyPackage || dllTotal == 0) {
@@ -400,7 +408,9 @@ PrecheckSummaryBoard PrecheckSummary::BuildFromFleet(const FleetSessionReport& f
         } else {
             item.state = TestItemState::Fail;
             item.reason = std::to_string(loadPass) + "/" + std::to_string(loadAttempted)
-                + " 加载成功（失败常与依赖、授权或 CRT 有关）"
+                + " 加载且绑定完整"
+                + (missingExports > 0 ? ("（缺失导出符号 " + std::to_string(missingExports) + " 个）") : std::string())
+                + "（失败常与依赖、导出符号、授权或 CRT 有关）"
                 + (loadSkip > 0
                     ? ("；另跳过 " + std::to_string(loadSkip) + " 个")
                     : std::string());
@@ -547,15 +557,15 @@ TestItemResult PrecheckSummary::EvaluateMultiObjectItem(const FleetSessionReport
         if (!mo.report.verdict.empty()) {
             ++tested;
             if (mo.report.verdict == "PASS") ++passed;
-            else if (mo.report.verdict == "FAIL") ++failed;
             else if (mo.report.verdict == "WARNING") ++warned;
+            else ++failed; // fail closed on unexpected verdicts
         }
     }
 
     const auto& fleetMo = fleet.fleetMultiObjectReport;
     const bool fleetRan = !fleetMo.verdict.empty();
-    const bool fleetFail = fleetRan && fleetMo.verdict == "FAIL";
     const bool fleetWarn = fleetRan && fleetMo.verdict == "WARNING";
+    const bool fleetFail = fleetRan && fleetMo.verdict != "PASS" && !fleetWarn;
 
     if (configured == 0 && !fleetRan) {
         item.state = TestItemState::Skipped;

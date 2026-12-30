@@ -1,7 +1,6 @@
 #ifndef QT_ENCODING_H
 #define QT_ENCODING_H
 
-#include "QtCompat.h"
 #include <QtCore/QString>
 #include <QtCore/QByteArray>
 #include <QtCore/QTextCodec>
@@ -32,12 +31,27 @@ inline std::string qToUtf8(const QString& s) {
 inline QString qDecodeLog(const std::string& s) {
     if (s.empty()) return QString();
     QTextCodec* utf8 = QTextCodec::codecForName("UTF-8");
-    if (utf8) {
+    if (!utf8) return QString::fromLocal8Bit(s.data(), static_cast<int>(s.size()));
+
+    QString out;
+    out.reserve(static_cast<int>(s.size()));
+    size_t start = 0;
+    while (start < s.size()) {
+        size_t nl = s.find('\n', start);
+        const size_t end = (nl == std::string::npos) ? s.size() : (nl + 1);
+        const char* segData = s.data() + start;
+        const int segLen = static_cast<int>(end - start);
+
         QTextCodec::ConverterState state;
-        QString u = utf8->toUnicode(s.data(), static_cast<int>(s.size()), &state);
-        if (state.invalidChars == 0) return u;
+        QString decoded = utf8->toUnicode(segData, segLen, &state);
+        if (state.invalidChars == 0 && state.remainingChars == 0) {
+            out.append(decoded);
+        } else {
+            out.append(QString::fromLocal8Bit(segData, segLen));
+        }
+        start = end;
     }
-    return QString::fromLocal8Bit(s.data(), static_cast<int>(s.size()));
+    return out;
 }
 
 #endif // QT_ENCODING_H

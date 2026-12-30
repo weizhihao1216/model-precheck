@@ -1,5 +1,5 @@
-import QtQuick 2.11
-import QtQuick.Controls 2.4
+import QtQuick 2.14
+import QtQuick.Controls 2.14
 
 // 全应用统一的下拉框外观：白底描边 + 展开列表（普通/高亮状态都清晰可读、行距紧凑）。
 // 实例若自行提供 contentItem / indicator / delegate / popup，则按实例的写法渲染。
@@ -37,7 +37,7 @@ ComboBox {
 
     delegate: ItemDelegate {
         id: option
-        width: control.width
+        width: ListView.view ? ListView.view.width : control.width - 8
         height: 30
         highlighted: control.highlightedIndex === index
         contentItem: Text {
@@ -46,9 +46,10 @@ ComboBox {
             // 与默认风格一致：textRole 模型用 modelData[role]，字符串模型直接用 modelData。
             // 不能用 textAt()，它会实例化代理从而递归。
             text: control.textRole
-                  ? (Array.isArray(control.model) ? modelData[control.textRole]
-                                                  : model[control.textRole])
-                  : modelData
+                  ? (Array.isArray(control.model)
+                     ? ((modelData !== undefined && modelData !== null) ? modelData[control.textRole] : "")
+                     : (model ? model[control.textRole] : ""))
+                  : (modelData !== undefined && modelData !== null ? modelData : "")
             color: option.highlighted ? "#0f5f58" : "#14213d"
             font.pixelSize: 11
             verticalAlignment: Text.AlignVCenter

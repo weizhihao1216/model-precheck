@@ -199,6 +199,10 @@ bool DllLoader::InvokeBound(const BoundEntry& be, CallContext& ctx, std::string&
         return true;
     }
     case CallSignature::CreateHandle: {
+        if (slot < 0) {
+            outErrorStr = be.meta.symbolName + ": invalid negative handle slot " + std::to_string(slot);
+            return false;
+        }
         ModelHandle h = nullptr;
         if (!SafeCallCreate(reinterpret_cast<FnModelCreate>(be.proc), &h, &exc) || !h) {
             outErrorStr = (exc != 0)
@@ -282,6 +286,8 @@ bool DllLoader::RunLifecycle(CallContext& ctx, int stepCount, std::string& outEr
                              std::vector<double>* outStepTimesMs) {
     // Setup once at the beginning (may be empty)
     if (!RunPhase(CallPhase::Setup, ctx, outErrorStr)) {
+        std::string teardownErr;
+        RunPhase(CallPhase::Teardown, ctx, teardownErr);
         return false;
     }
 
@@ -293,6 +299,8 @@ bool DllLoader::RunLifecycle(CallContext& ctx, int stepCount, std::string& outEr
         for (int i = 0; i < stepCount; ++i) {
             auto t0 = std::chrono::high_resolution_clock::now();
             if (!RunPhase(CallPhase::Step, ctx, outErrorStr)) {
+                std::string teardownErr;
+                RunPhase(CallPhase::Teardown, ctx, teardownErr);
                 return false;
             }
             auto t1 = std::chrono::high_resolution_clock::now();
@@ -306,9 +314,9 @@ bool DllLoader::RunLifecycle(CallContext& ctx, int stepCount, std::string& outEr
     }
 
     std::string teardownErr;
-    RunPhase(CallPhase::Teardown, ctx, teardownErr);
-    if (!teardownErr.empty() && outErrorStr.empty()) {
-        outErrorStr = teardownErr;
+    if (!RunPhase(CallPhase::Teardown, ctx, teardownErr)) {
+        if (outErrorStr.empty()) outErrorStr = teardownErr;
+        return false;
     }
     return true;
 }

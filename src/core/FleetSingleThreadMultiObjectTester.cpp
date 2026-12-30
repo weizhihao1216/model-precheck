@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <random>
+#include <set>
 #include <sstream>
 
 namespace {
@@ -14,10 +16,12 @@ void recordFail(MultiObjectResult& result, int returnCode, unsigned long excepti
                 int step, bool baseline, const char* phase) {
     if (baseline) result.baselineReturnCode = returnCode;
     else result.interleavedReturnCode = returnCode;
-    result.exceptionOccurred = exceptionCode != 0;
-    result.exceptionCode = exceptionCode;
-    result.faultStep = step;
-    result.detail = phase;
+    if (exceptionCode != 0) {
+        result.exceptionOccurred = true;
+        if (result.exceptionCode == 0) result.exceptionCode = exceptionCode;
+    }
+    if (result.faultStep < 0 && step >= 0) result.faultStep = step;
+    if (result.detail.empty() && phase) result.detail = phase;
 }
 
 } // namespace
@@ -36,9 +40,10 @@ FleetMultiObjectTestReport FleetSingleThreadMultiObjectTester::Run(
         report.logMessages.push_back("FAIL: " + report.summary);
         return report;
     }
-    if (config.stepCount < 1 || config.stepDt <= 0.0) {
+    if (config.stepCount < 1 || !std::isfinite(config.stepDt) || config.stepDt <= 0.0
+        || !std::isfinite(config.tolerance) || config.tolerance < 0.0) {
         report.verdict = "FAIL";
-        report.summary = "步数与 dt 必须大于 0";
+        report.summary = "步数与 dt 必须大于 0，容差必须为非负有限数";
         report.logMessages.push_back("FAIL: " + report.summary);
         return report;
     }
@@ -53,11 +58,18 @@ FleetMultiObjectTestReport FleetSingleThreadMultiObjectTester::Run(
     };
 
     std::vector<Slot> slots;
+    std::set<MultiObjectHarness*> seenHarnesses;
     for (size_t mi = 0; mi < config.models.size(); ++mi) {
         const FleetMultiObjectModelSpec& spec = config.models[mi];
         if (!spec.harness || !spec.harness->IsLoaded()) {
             report.verdict = "FAIL";
             report.summary = "型号「" + spec.modelName + "」多对象 Harness 未加载";
+            report.logMessages.push_back("FAIL: " + report.summary);
+            return report;
+        }
+        if (!seenHarnesses.insert(spec.harness).second) {
+            report.verdict = "FAIL";
+            report.summary = "跨型号对象交错配置中存在重复的 Harness 实例: " + spec.modelName;
             report.logMessages.push_back("FAIL: " + report.summary);
             return report;
         }
@@ -123,6 +135,7 @@ FleetMultiObjectTestReport FleetSingleThreadMultiObjectTester::Run(
             if (slot.modelIndex != static_cast<int>(mi)) continue;
             FleetMultiObjectResult& item =
                 report.objectResults[static_cast<size_t>(slot.fleetResultIndex)];
+            item.detail.baselineTrajectory.reserve(static_cast<size_t>(config.stepCount));
             unsigned long seh = 0;
             void* object = spec.harness->CreateLiveObject(slot.localObjectId, &seh);
             if (!object) {
@@ -132,7 +145,12 @@ FleetMultiObjectTestReport FleetSingleThreadMultiObjectTester::Run(
             const int initRc = spec.harness->InitLiveObject(object, slot.localObjectId, &seh);
             if (initRc != 0 || seh != 0) {
                 recordFail(item.detail, initRc, seh, -1, true, "基线初始化失败");
-                spec.harness->DestroyLiveObject(object, slot.localObjectId, &seh);
+                unsigned long destroySeh = 0;
+                spec.harness->DestroyLiveObject(object, slot.localObjectId, &destroySeh);
+                if (destroySeh != 0 && !item.detail.exceptionOccurred) {
+                    recordFail(item.detail, item.detail.baselineReturnCode, destroySeh, -1, true,
+                               "基线销毁对象失败");
+                }
                 continue;
             }
             for (int step = 0; step < config.stepCount; ++step) {
@@ -146,7 +164,7 @@ FleetMultiObjectTestReport FleetSingleThreadMultiObjectTester::Run(
                 item.detail.baselineTrajectory.push_back({ lat, lon });
             }
             spec.harness->DestroyLiveObject(object, slot.localObjectId, &seh);
-            if (seh != 0 && item.detail.detail.empty())
+            if (seh != 0 && !item.detail.exceptionOccurred)
                 recordFail(item.detail, item.detail.baselineReturnCode, seh, -1, true,
                            "基线销毁对象失败");
         }
@@ -171,10 +189,12 @@ FleetMultiObjectTestReport FleetSingleThreadMultiObjectTester::Run(
             }
             return report;
         }
-        for (Slot& slot : slots) {
+        for (size_t si = 0; si < slots.size(); ++si) {
+            Slot& slot = slots[si];
             if (slot.modelIndex != static_cast<int>(mi)) continue;
             FleetMultiObjectResult& item =
                 report.objectResults[static_cast<size_t>(slot.fleetResultIndex)];
+            item.detail.interleavedTrajectory.reserve(static_cast<size_t>(config.stepCount));
             unsigned long seh = 0;
             slot.live = spec.harness->CreateLiveObject(slot.localObjectId, &seh);
             if (!slot.live) {
@@ -189,6 +209,15 @@ FleetMultiObjectTestReport FleetSingleThreadMultiObjectTester::Run(
         }
     }
 
+    std::vector<bool> interleavedFailed(slots.size(), false);
+    for (size_t si = 0; si < slots.size(); ++si) {
+        const FleetMultiObjectResult& item =
+            report.objectResults[static_cast<size_t>(slots[si].fleetResultIndex)];
+        if (!slots[si].live || item.detail.interleavedReturnCode != 0) {
+            interleavedFailed[si] = true;
+        }
+    }
+
     std::vector<int> order(slots.size());
     std::iota(order.begin(), order.end(), 0);
     if (config.schedule == MultiObjectSchedule::Reverse)
@@ -198,24 +227,24 @@ FleetMultiObjectTestReport FleetSingleThreadMultiObjectTester::Run(
     for (int step = 0; step < config.stepCount; ++step) {
         if (config.schedule == MultiObjectSchedule::DeterministicRandom)
             std::shuffle(order.begin(), order.end(), random);
-        const auto frameStart = std::chrono::high_resolution_clock::now();
+        const auto frameStart = std::chrono::steady_clock::now();
         for (int globalId : order) {
             Slot& slot = slots[static_cast<size_t>(globalId)];
             FleetMultiObjectResult& item =
                 report.objectResults[static_cast<size_t>(slot.fleetResultIndex)];
-            if (!slot.live || item.detail.interleavedReturnCode != 0
-                || item.detail.exceptionOccurred) continue;
+            if (interleavedFailed[static_cast<size_t>(globalId)] || !slot.live) continue;
             double lat = 0.0, lon = 0.0;
             unsigned long seh = 0;
             const int stepRc = slot.harness->StepLiveObject(
                 slot.live, slot.localObjectId, step, &lat, &lon, &seh);
             if (stepRc != 0 || seh != 0) {
+                interleavedFailed[static_cast<size_t>(globalId)] = true;
                 recordFail(item.detail, stepRc, seh, step, false, "交错步进失败");
                 continue;
             }
             item.detail.interleavedTrajectory.push_back({ lat, lon });
         }
-        const auto frameEnd = std::chrono::high_resolution_clock::now();
+        const auto frameEnd = std::chrono::steady_clock::now();
         report.maxFrameTimeMs = (std::max)(
             report.maxFrameTimeMs,
             std::chrono::duration<double, std::milli>(frameEnd - frameStart).count());
@@ -242,17 +271,32 @@ FleetMultiObjectTestReport FleetSingleThreadMultiObjectTester::Run(
         MultiObjectResult& result = item.detail;
         const size_t count = (std::min)(result.baselineTrajectory.size(),
                                         result.interleavedTrajectory.size());
+        bool nonFinite = false;
         for (size_t i = 0; i < count; ++i) {
-            const double dLat = result.baselineTrajectory[i].lat
-                              - result.interleavedTrajectory[i].lat;
-            const double dLon = result.baselineTrajectory[i].lon
-                              - result.interleavedTrajectory[i].lon;
+            const double bLat = result.baselineTrajectory[i].lat;
+            const double bLon = result.baselineTrajectory[i].lon;
+            const double iLat = result.interleavedTrajectory[i].lat;
+            const double iLon = result.interleavedTrajectory[i].lon;
+            const double dLat = bLat - iLat;
+            const double dLon = bLon - iLon;
+            const double deviation = std::sqrt(dLat * dLat + dLon * dLon);
+            if (!std::isfinite(bLat) || !std::isfinite(bLon)
+                || !std::isfinite(iLat) || !std::isfinite(iLon)
+                || !std::isfinite(deviation)) {
+                nonFinite = true;
+                result.maxPositionDeviation = std::numeric_limits<double>::infinity();
+                break;
+            }
             result.maxPositionDeviation = (std::max)(
-                result.maxPositionDeviation,
-                std::sqrt(dLat * dLat + dLon * dLon));
+                result.maxPositionDeviation, deviation);
         }
-        report.maxPositionDeviation = (std::max)(
-            report.maxPositionDeviation, result.maxPositionDeviation);
+        if (nonFinite && result.detail.empty()) {
+            result.detail = "检测到非有限轨迹输出 (NaN/Inf)";
+        }
+        if (!std::isfinite(result.maxPositionDeviation)
+            || result.maxPositionDeviation > report.maxPositionDeviation) {
+            report.maxPositionDeviation = result.maxPositionDeviation;
+        }
 
         const bool complete =
             static_cast<int>(result.baselineTrajectory.size()) == config.stepCount
@@ -264,13 +308,15 @@ FleetMultiObjectTestReport FleetSingleThreadMultiObjectTester::Run(
         if (result.detail.empty()) {
             if (result.baselineTrajectory.size() != result.interleavedTrajectory.size())
                 result.detail = "基线与交错轨迹点数不一致";
-            else if (result.maxPositionDeviation > config.tolerance)
+            else if (!std::isfinite(result.maxPositionDeviation)
+                     || result.maxPositionDeviation > config.tolerance)
                 result.detail = "跨型号交错偏离基线，疑似跨型号状态串扰";
             else
                 result.detail = "跨型号状态隔离正常";
         }
         if (result.exceptionOccurred) ++report.exceptionCount;
-        if (!failed && result.maxPositionDeviation <= config.tolerance)
+        if (!failed && std::isfinite(result.maxPositionDeviation)
+            && result.maxPositionDeviation <= config.tolerance)
             ++report.completedObjects;
         else if (!failed)
             ++report.interferenceCount;

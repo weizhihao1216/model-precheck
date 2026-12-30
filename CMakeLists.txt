@@ -1,10 +1,18 @@
 cmake_minimum_required(VERSION 3.12)
 project(model-precheck VERSION 1.0.0 LANGUAGES C CXX)
 
+if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "This project requires Visual Studio 2022 (MSVC v143 x64).")
+endif()
+if(NOT MSVC_TOOLSET_VERSION EQUAL 143)
+    message(FATAL_ERROR "This project requires Visual Studio 2022 (MSVC v143 x64); found toolset v${MSVC_TOOLSET_VERSION}.")
+endif()
+
 add_compile_definitions(NOMINMAX)
 add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
 add_compile_definitions(_SILENCE_ALL_CXX17_DEPRECATION_WARNINGS)
 add_compile_definitions(_SILENCE_ALL_CXX20_DEPRECATION_WARNINGS)
+add_compile_definitions(_SILENCE_STDEXT_ARR_ITERS_DEPRECATION_WARNING)
 
 set(CMAKE_CXX_STANDARD 14)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -53,12 +61,6 @@ if(NOT _QT_ROOT)
             if(EXISTS "${_TP_DIR}/Qt5.14/vc143/x64/lib/cmake/Qt5")
                 set(_QT_ROOT "${_TP_DIR}/Qt5.14/vc143/x64")
                 break()
-            elseif(EXISTS "${_TP_DIR}/Qt5.14/msvc2017_64/lib/cmake/Qt5")
-                set(_QT_ROOT "${_TP_DIR}/Qt5.14/msvc2017_64")
-                break()
-            elseif(EXISTS "${_TP_DIR}/Qt5.11/vc140/x64/lib/cmake/Qt5")
-                set(_QT_ROOT "${_TP_DIR}/Qt5.11/vc140/x64")
-                break()
             endif()
         endif()
     endforeach()
@@ -74,16 +76,19 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTOUIC ON)
 set(CMAKE_AUTORCC ON)
 
-find_package(Qt5 COMPONENTS
+find_package(Qt5 5.14 COMPONENTS
     Widgets
     Charts
     PrintSupport
     Qml
     Quick
     QuickControls2
-    QuickWidgets
     REQUIRED
 )
+
+if(Qt5_VERSION VERSION_LESS "5.14.0" OR NOT Qt5_VERSION VERSION_LESS "5.15.0")
+    message(FATAL_ERROR "This project requires Qt 5.14 (5.14.2 x64); found Qt ${Qt5_VERSION}.")
+endif()
 
 include_directories(
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -167,6 +172,7 @@ add_executable(MultiObjectHarnessSmoke EXCLUDE_FROM_ALL
     tests/MultiObjectHarnessSmoke.cpp
     src/core/MultiObjectHarness.cpp
     src/core/InterfaceMappingProfile.cpp
+    src/core/PackageScanner.cpp
     src/core/PeAnalyzer.cpp
     src/core/SingleThreadMultiObjectTester.cpp
     src/core/UserCodeHarness.cpp

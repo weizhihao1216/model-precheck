@@ -2,12 +2,13 @@
 title model-precheck Packaging Script
 setlocal EnableDelayedExpansion
 
-set PROJECT_DIR=%~dp0
-set DIST_ROOT=%PROJECT_DIR%dist
-set APP_CODE=model-precheck
-set APP_VERSION=v1.0.0
-set APP_PLATFORM=windows
-set PACKAGE_NAME=%APP_CODE%_%APP_VERSION%_%APP_PLATFORM%
+set "PROJECT_DIR=%~dp0"
+set "PROJECT_ROOT=%PROJECT_DIR:~0,-1%"
+set "DIST_ROOT=%PROJECT_DIR%dist"
+set "APP_CODE=model-precheck"
+set "APP_VERSION=v1.0.0"
+set "APP_PLATFORM=windows"
+set "PACKAGE_NAME=%APP_CODE%_%APP_VERSION%_%APP_PLATFORM%"
 
 echo ============================================================
 echo   %APP_CODE% Packaging Script (%PACKAGE_NAME%)
@@ -20,40 +21,68 @@ if %ERRORLEVEL% neq 0 (
     if exist "%ProgramFiles%\CMake\bin\cmake.exe" set "PATH=%ProgramFiles%\CMake\bin;!PATH!"
     if exist "%ProgramFiles(x86)%\CMake\bin\cmake.exe" set "PATH=%ProgramFiles(x86)%\CMake\bin;!PATH!"
 )
-where cmake.exe >nul 2>nul
-if %ERRORLEVEL% neq 0 (
-    echo [ERROR] CMake not found. Please install CMake or add it to PATH.
-    exit /b 1
-)
 
-REM 2. Discover Qt 5.14 via Environment Variables (NO hardcoded paths)
+REM 2. Discover Qt 5.14.2 x64 (vc143) strictly via Environment Variables (NO hardcoded paths)
 set "QT_DIR="
-
 if not "%~1"=="" if exist "%~1\bin\windeployqt.exe" set "QT_DIR=%~1"
-
 if not defined QT_DIR if defined ThirdPart if exist "%ThirdPart%\Qt5.14\vc143\x64\bin\windeployqt.exe" set "QT_DIR=%ThirdPart%\Qt5.14\vc143\x64"
-if not defined QT_DIR if defined ThirdPart if exist "%ThirdPart%\Qt5.14\msvc2017_64\bin\windeployqt.exe" set "QT_DIR=%ThirdPart%\Qt5.14\msvc2017_64"
 if not defined QT_DIR if defined THIRDPARTY if exist "%THIRDPARTY%\Qt5.14\vc143\x64\bin\windeployqt.exe" set "QT_DIR=%THIRDPARTY%\Qt5.14\vc143\x64"
-if not defined QT_DIR if defined THIRDPARTY if exist "%THIRDPARTY%\Qt5.14\msvc2017_64\bin\windeployqt.exe" set "QT_DIR=%THIRDPARTY%\Qt5.14\msvc2017_64"
-
-REM Fallback check %QTDIR% or %QT_DIR%
 if not defined QT_DIR if defined QTDIR if exist "%QTDIR%\bin\windeployqt.exe" (
     echo %QTDIR% | findstr /I "5.14" >nul && set "QT_DIR=%QTDIR%"
 )
-if not defined QT_DIR if defined QTDIR if exist "%QTDIR%\bin\windeployqt.exe" set "QT_DIR=%QTDIR%"
 
 if not defined QT_DIR (
-    echo [ERROR] Qt installation not found. Please set %%QTDIR%% or %%ThirdPart%% to your Qt 5.14 directory.
+    echo [ERROR] Qt 5.14.2 ^(vc143 x64^) installation not found. Please set %%QTDIR%% or %%ThirdPart%%.
+    exit /b 1
+)
+
+REM 3. Locate Visual Studio 2022 (17.x) or VS 18 with MSVC v143 toolset
+set "VSWHERE_DIR=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer"
+set "VS_GENERATOR="
+set "VS_PATH="
+set "CMAKE_EXE=cmake.exe"
+
+if not exist "%VSWHERE_DIR%\vswhere.exe" goto :after_vswhere
+
+pushd "%VSWHERE_DIR%"
+for /f "usebackq delims=" %%I in (`vswhere.exe -version "[17.0,18.0)" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do (
+    set "VS_PATH=%%I"
+)
+if defined VS_PATH (
+    popd
+    set "VS_GENERATOR=Visual Studio 17 2022"
+    goto :after_vswhere
+)
+
+for /f "usebackq delims=" %%I in (`vswhere.exe -version "[18.0,19.0)" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do (
+    set "VS_PATH=%%I"
+)
+popd
+if not defined VS_PATH goto :after_vswhere
+if exist "%VS_PATH%\MSBuild\Microsoft\VC\v170\Platforms\x64\PlatformToolsets\v143" (
+    set "VS_GENERATOR=Visual Studio 18 2026"
+    if exist "%VS_PATH%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" (
+        set "CMAKE_EXE=%VS_PATH%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
+    )
+) else (
+    set "VS_PATH="
+)
+
+:after_vswhere
+if not defined VS_GENERATOR (
+    echo [ERROR] Visual Studio 2022 ^(MSVC v143 x64^) toolset not found.
     exit /b 1
 )
 
 echo Qt Path       : %QT_DIR%
 echo Package Name  : %PACKAGE_NAME%
 echo Output Dir    : %DIST_ROOT%
-echo Target Base   : Visual Studio 2022 (MSVC v143) / Qt 5.14 (x64)
+echo Target Base   : Visual Studio 2022 (MSVC v143 x64) / Qt 5.14.2 (x64)
+echo Generator     : %VS_GENERATOR% (-A x64 -T v143)
+echo CMake         : %CMAKE_EXE%
 echo.
 
-REM 3. Clean and prepare dist directory
+REM 4. Clean and prepare dist directory
 if exist "%DIST_ROOT%" (
     echo [0/6] Cleaning previous dist directory...
     rmdir /S /Q "%DIST_ROOT%"
@@ -67,32 +96,29 @@ set "BUILD_DIR=%PROJECT_DIR%build_pkg"
 if exist "%PKG_DIR%" rmdir /S /Q "%PKG_DIR%"
 mkdir "%PKG_DIR%"
 
-echo [1/6] Configuring CMake (Prioritizing VS2022)...
+REM Clear stale build cache if generator or toolset changed (e.g. old VS 2017 cache)
+if exist "%BUILD_DIR%\CMakeCache.txt" (
+    set "CACHE_OK=1"
+    findstr /C:"CMAKE_GENERATOR:INTERNAL=%VS_GENERATOR%" "%BUILD_DIR%\CMakeCache.txt" >nul || set "CACHE_OK=0"
+    findstr /C:"CMAKE_GENERATOR_TOOLSET:INTERNAL=v143" "%BUILD_DIR%\CMakeCache.txt" >nul || set "CACHE_OK=0"
+    if "!CACHE_OK!"=="0" (
+        echo [INFO] Removing stale build_pkg cache with mismatched generator/toolset...
+        rmdir /S /Q "%BUILD_DIR%"
+    )
+)
+
+echo [1/6] Configuring CMake (MSVC v143 x64 / Qt 5.14.2)...
 set "QTDIR=%QT_DIR%"
 set "PATH=%QT_DIR%\bin;%PATH%"
 
-REM Detect VS2022 generator availability
-set "VS_GENERATOR="
-cmake -G "Visual Studio 17 2022" -A x64 -B "%DIST_ROOT%\_probe_vs" >nul 2>nul
-if !ERRORLEVEL! equ 0 (
-    set "VS_GENERATOR=Visual Studio 17 2022"
-    rmdir /S /Q "%DIST_ROOT%\_probe_vs" >nul 2>nul
-)
-
-if defined VS_GENERATOR (
-    echo Using Generator: !VS_GENERATOR!
-    cmake -G "!VS_GENERATOR!" -A x64 -B "%BUILD_DIR%" -DCMAKE_INSTALL_PREFIX="%PKG_DIR%" -DCMAKE_PREFIX_PATH="%QT_DIR%"
-) else (
-    echo Using Generator: Default MSVC ^(Fallback^)
-    cmake -B "%BUILD_DIR%" -A x64 -DCMAKE_INSTALL_PREFIX="%PKG_DIR%" -DCMAKE_PREFIX_PATH="%QT_DIR%"
-)
+"%CMAKE_EXE%" -G "%VS_GENERATOR%" -A x64 -T v143 -S "%PROJECT_ROOT%" -B "%BUILD_DIR%" -DCMAKE_INSTALL_PREFIX="%PKG_DIR%" -DCMAKE_PREFIX_PATH="%QT_DIR%"
 if %ERRORLEVEL% neq 0 (
     echo [ERROR] CMake configure failed
     exit /b 1
 )
 
 echo [2/6] Building Release target and installing...
-cmake --build "%BUILD_DIR%" --config Release --target install
+"%CMAKE_EXE%" --build "%BUILD_DIR%" --config Release --target install
 if %ERRORLEVEL% neq 0 (
     echo [ERROR] Build failed
     exit /b 1
@@ -143,6 +169,10 @@ for /R "%PKG_DIR%\sample_models" %%F in (*__run*.dll) do if exist "%%F" del /F /
 echo [6/6] Creating ZIP archive (%PACKAGE_NAME%.zip)...
 if exist "%PKG_ZIP%" del /F /Q "%PKG_ZIP%"
 powershell -NoProfile -Command "Compress-Archive -Path '%PKG_DIR%' -DestinationPath '%PKG_ZIP%' -Force"
+if %ERRORLEVEL% neq 0 (
+    echo [ERROR] ZIP archive creation failed!
+    exit /b 1
+)
 echo [OK] Package Created: %PKG_ZIP%
 echo.
 

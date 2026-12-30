@@ -6,7 +6,7 @@ This file provides system context, tech stack rules, and component locations for
 
 - **Project Purpose**: Validate third-party C++ weapon model DLLs prior to simulation engine integration.
 - **Primary Spec File**: See [`README.md`](file:///d:/HR/Game/ModelPrecheck/README.md) for full requirement mapping (F1-F13).
-- **Environment**: Visual Studio 2022 (MSVC v143 x64) [Primary/Recommended] / VS 2017 (MSVC v141) [Compatible], Qt 5.14.2 x64 (resolved dynamically via %QTDIR% or %ThirdPart%), CMake 3.12+.
+- **Environment**: Visual Studio 2022 (MSVC v143 x64), Qt 5.14.2 x64 (resolved dynamically via %QTDIR% or %ThirdPart%), CMake 3.12+.
 
 ## 2. Mandatory Rules
 
