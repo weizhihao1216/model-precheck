@@ -3,6 +3,7 @@
 #include "../utils/QtEncoding.h"
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <QDateTime>
 #include <QCoreApplication>
@@ -16,6 +17,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMetaObject>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QTime>
@@ -181,6 +183,9 @@ QmlAppController::~QmlAppController() {
 }
 
 void QmlAppController::refresh() {
+    if (isAnyTaskBusy()) return;
+    invalidatePackageScanCache();
+    ++m_modelSyncRevision;
     m_snapshot = SessionSnapshot();
     m_restoreSnapshot = SessionSnapshot();
     m_restorePending = false;
@@ -211,7 +216,9 @@ void QmlAppController::refresh() {
 }
 
 void QmlAppController::acceptSessionRestore() {
-    if (!m_restorePending) return;
+    if (isAnyTaskBusy() || !m_restorePending) return;
+    invalidatePackageScanCache();
+    ++m_modelSyncRevision;
     m_snapshot = m_restoreSnapshot;
     for (auto& model : m_snapshot.models) {
         if (model.userMainBody.trimmed().isEmpty()) {
@@ -230,7 +237,9 @@ void QmlAppController::acceptSessionRestore() {
 }
 
 void QmlAppController::skipSessionRestore() {
-    if (!m_restorePending) return;
+    if (isAnyTaskBusy() || !m_restorePending) return;
+    invalidatePackageScanCache();
+    ++m_modelSyncRevision;
     m_snapshot = SessionSnapshot();
     m_restoreSnapshot = SessionSnapshot();
     m_restorePending = false;
@@ -394,12 +403,27 @@ QStringList QmlAppController::selectedHeaderSymbols() const {
     return result;
 }
 
+const ModelPackageFiles& QmlAppController::scanPackageCached(const QString& packageDir) const {
+    const QString normalized = QDir::toNativeSeparators(packageDir.trimmed());
+    if (!m_hasCachedScan || m_cachedScanDir.compare(normalized, Qt::CaseInsensitive) != 0) {
+        m_cachedScanDir = normalized;
+        m_cachedScanFiles = PackageScanner::ScanPackageDirectory(normalized.toUtf8().toStdString());
+        m_hasCachedScan = true;
+    }
+    return m_cachedScanFiles;
+}
+
+void QmlAppController::invalidatePackageScanCache() const {
+    m_hasCachedScan = false;
+    m_cachedScanDir.clear();
+    m_cachedScanFiles = ModelPackageFiles();
+}
+
 QVariantList QmlAppController::selectedPackageContents() const {
     QVariantList result;
     const auto* model = selectedSnapshotModel();
     if (!model || model->packageDir.trimmed().isEmpty()) return result;
-    const ModelPackageFiles scanned = PackageScanner::ScanPackageDirectory(
-        model->packageDir.toUtf8().toStdString());
+    const ModelPackageFiles& scanned = scanPackageCached(model->packageDir);
     auto appendFiles = [&result, &model](const std::vector<std::string>& files,
                                          const QString& kind,
                                          const QString& root,
@@ -432,16 +456,14 @@ QVariantList QmlAppController::selectedPackageContents() const {
 bool QmlAppController::selectedPackageLayoutValid() const {
     const auto* model = selectedSnapshotModel();
     if (!model || model->packageDir.trimmed().isEmpty()) return false;
-    return PackageScanner::ScanPackageDirectory(
-        model->packageDir.toUtf8().toStdString()).layoutValid();
+    return scanPackageCached(model->packageDir).layoutValid();
 }
 
 QString QmlAppController::selectedPackageSummary() const {
     const auto* model = selectedSnapshotModel();
     if (!model || model->packageDir.trimmed().isEmpty())
         return QString::fromUtf8("尚未选择模型包");
-    const ModelPackageFiles scanned = PackageScanner::ScanPackageDirectory(
-        model->packageDir.toUtf8().toStdString());
+    const ModelPackageFiles& scanned = scanPackageCached(model->packageDir);
     return QString::fromUtf8("头文件 %1（已选 %2） · LIB %3 · DLL %4 · Release %5/%6 · Debug %7/%8")
         .arg(scanned.allHeaderFiles.size()).arg(model->headerPaths.size())
         .arg(scanned.allLibFiles.size()).arg(scanned.allDllFiles.size())
@@ -728,7 +750,8 @@ void QmlAppController::runSelectedStaticChecks() {
         .arg(modelName);
     emit specialtyChanged();
 
-    QThread* thread = QThread::create([this, model, modelName]() {
+    const QPointer<QmlAppController> self(this);
+    QThread* thread = QThread::create([self, model, modelName]() {
         const ModelPackageFiles package = PackageScanner::ScanPackageDirectory(
             model.packageDir.toUtf8().toStdString());
         QVariantList headers;
@@ -800,7 +823,7 @@ void QmlAppController::runSelectedStaticChecks() {
             const bool isDebug = std::find(package.debugDllFiles.begin(),
                                            package.debugDllFiles.end(), path)
                 != package.debugDllFiles.end();
-            const PeAnalysisReport pe = PeAnalyzer::AnalyzeDll(path, searchPaths);
+            const PeAnalysisReport pe = PeAnalyzer::AnalyzeDll(path, searchPaths, {});
             QVariantMap row;
             row.insert(QStringLiteral("name"), QFileInfo(QString::fromUtf8(path.c_str())).fileName());
             row.insert(QStringLiteral("path"), QString::fromUtf8(path.c_str()));
@@ -880,16 +903,18 @@ void QmlAppController::runSelectedStaticChecks() {
         result.insert(QStringLiteral("libraryPassed"), passedLibraries);
         result.insert(QStringLiteral("dllPassed"), passedDlls);
 
-        QMetaObject::invokeMethod(this, [this, result]() {
-            m_specialtyStaticReport = result;
-            m_specialtyMessage = QString::fromUtf8("模型包单项检查完成：头文件 %1/%2，LIB %3/%4，DLL %5/%6。")
+        if (!self) return;
+        QMetaObject::invokeMethod(self.data(), [self, result]() {
+            if (!self) return;
+            self->m_specialtyStaticReport = result;
+            self->m_specialtyMessage = QString::fromUtf8("模型包单项检查完成：头文件 %1/%2，LIB %3/%4，DLL %5/%6。")
                 .arg(result.value(QStringLiteral("headerPassed")).toInt())
                 .arg(result.value(QStringLiteral("headers")).toList().size())
                 .arg(result.value(QStringLiteral("libraryPassed")).toInt())
                 .arg(result.value(QStringLiteral("libraries")).toList().size())
                 .arg(result.value(QStringLiteral("dllPassed")).toInt())
                 .arg(result.value(QStringLiteral("dlls")).toList().size());
-            emit specialtyChanged();
+            emit self->specialtyChanged();
         }, Qt::QueuedConnection);
     });
     m_specialtyThread = thread;
@@ -1088,6 +1113,10 @@ void QmlAppController::selectModel(int modelIndex) {
         return;
     const bool changed = m_selectedModelIndex != modelIndex;
     m_selectedModelIndex = modelIndex;
+    if (changed) {
+        invalidatePackageScanCache();
+        ++m_modelSyncRevision;
+    }
     m_configurationMessage.clear();
     m_compileLog.clear();
     m_multiObjectMessage.clear();
@@ -1118,6 +1147,9 @@ void QmlAppController::updateModelInstanceCount(int modelIndex, int count) {
 }
 
 void QmlAppController::addModelInQml() {
+    if (isAnyTaskBusy()) return;
+    invalidatePackageScanCache();
+    ++m_modelSyncRevision;
     m_fleetMultiObjectSelection.clear();
     m_fleetMultiObjectCounts.clear();
     SessionModelSnapshot model;
@@ -1134,9 +1166,12 @@ void QmlAppController::addModelInQml() {
 }
 
 void QmlAppController::removeSelectedModel() {
+    if (isAnyTaskBusy()) return;
     if (m_selectedModelIndex < 0
         || m_selectedModelIndex >= static_cast<int>(m_snapshot.models.size()))
         return;
+    invalidatePackageScanCache();
+    ++m_modelSyncRevision;
     const QString removedName = selectedModelName();
     m_fleetMultiObjectSelection.clear();
     m_fleetMultiObjectCounts.clear();
@@ -1164,6 +1199,7 @@ void QmlAppController::invalidateSelectedCompilation(const QString& message) {
 }
 
 void QmlAppController::addRandomVariable() {
+    if (isAnyTaskBusy()) return;
     auto* model = selectedSnapshotModel();
     if (!model) return;
     RandomVarDef variable;
@@ -1192,6 +1228,7 @@ void QmlAppController::addRandomVariable() {
 void QmlAppController::updateRandomVariable(int row, bool enabled, const QString& name,
                                              const QString& type, double minimum,
                                              double maximum) {
+    if (isAnyTaskBusy()) return;
     auto* model = selectedSnapshotModel();
     if (!model || row < 0 || row >= static_cast<int>(model->randomVars.size()))
         return;
@@ -1231,6 +1268,7 @@ void QmlAppController::updateRandomVariable(int row, bool enabled, const QString
 }
 
 void QmlAppController::removeRandomVariable(int row) {
+    if (isAnyTaskBusy()) return;
     auto* model = selectedSnapshotModel();
     if (!model || row < 0 || row >= static_cast<int>(model->randomVars.size()))
         return;
@@ -1239,6 +1277,7 @@ void QmlAppController::removeRandomVariable(int row) {
 }
 
 void QmlAppController::browseSelectedPackage() {
+    if (isAnyTaskBusy()) return;
     auto* model = selectedSnapshotModel();
     if (!model) return;
     const QString selected = QFileDialog::getExistingDirectory(
@@ -1248,6 +1287,7 @@ void QmlAppController::browseSelectedPackage() {
     if (selected.isEmpty()) return;
 
     const QString packageDir = QDir::toNativeSeparators(selected);
+    invalidatePackageScanCache();
     CleanupPrivateModuleCopies(packageDir.toUtf8().toStdString());
     const ModelPackageFiles scanned =
         PackageScanner::ScanPackageDirectory(packageDir.toUtf8().toStdString());
@@ -1271,6 +1311,7 @@ void QmlAppController::browseSelectedPackage() {
 }
 
 void QmlAppController::setHeaderSelected(const QString& path, bool selected) {
+    if (isAnyTaskBusy()) return;
     auto* model = selectedSnapshotModel();
     if (!model) return;
     const QString normalized = QDir::toNativeSeparators(path);
@@ -1289,6 +1330,7 @@ void QmlAppController::setHeaderSelected(const QString& path, bool selected) {
 }
 
 void QmlAppController::selectAllPackageHeaders(bool selected) {
+    if (isAnyTaskBusy()) return;
     auto* model = selectedSnapshotModel();
     if (!model || model->packageDir.trimmed().isEmpty()) return;
     model->headerPaths.clear();
@@ -1311,6 +1353,7 @@ void QmlAppController::selectAllPackageHeaders(bool selected) {
 }
 
 void QmlAppController::saveSelectedUserMain(const QString& code) {
+    if (isAnyTaskBusy()) return;
     auto* model = selectedSnapshotModel();
     if (!model) return;
     if (model->userMainBody == code) {
@@ -1341,7 +1384,7 @@ CompileResult QmlAppController::compileSnapshotModel(SessionModelSnapshot& model
     if (scanned.includeDirExists) config.includeDirs.push_back(scanned.includeDir);
     if (scanned.modelsDirExists) config.libPaths.push_back(scanned.modelsDir);
     if (scanned.libDirExists) config.libPaths.push_back(scanned.libDir);
-    // 浼樺厛閾炬帴 Release 搴撴枃浠讹紱鑻ユ湭鍖哄垎鍒欓摼鎺ュ叏閮紱瑙ｉ櫎 <=20 纭紪鐮佷笂闄愬苟鍘婚噸
+    // 优先链接 Release 库文件；若未区分则链接全部；去重且不设 <=20 硬上限
     const auto& libsToLink = !scanned.releaseLibFiles.empty()
         ? scanned.releaseLibFiles : scanned.allLibFiles;
     for (const auto& lib : libsToLink) {
@@ -1406,16 +1449,17 @@ void QmlAppController::ensureModelsCompiledForPrecheck() {
     }
     int compiled = 0;
     for (int i = 0; i < static_cast<int>(m_snapshot.models.size()); ++i) {
-        SessionModelSnapshot& model = m_snapshot.models[static_cast<size_t>(i)];
-        if (!model.lastUserHarnessDll.isEmpty()
-            && QFileInfo::exists(model.lastUserHarnessDll)) {
+        if (m_precheckCancelFlag && m_precheckCancelFlag->load()) break;
+        const SessionModelSnapshot& checkModel = m_snapshot.models[static_cast<size_t>(i)];
+        if (!checkModel.lastUserHarnessDll.isEmpty()
+            && QFileInfo::exists(checkModel.lastUserHarnessDll)) {
             continue;
         }
-        if (model.packageDir.trimmed().isEmpty() || model.headerPaths.isEmpty()
-            || model.userMainBody.trimmed().isEmpty()) {
+        if (checkModel.packageDir.trimmed().isEmpty() || checkModel.headerPaths.isEmpty()
+            || checkModel.userMainBody.trimmed().isEmpty()) {
             continue;  // 未配置完整的型号由预检标记为“未运行”。
         }
-        const QString name = DisplayName(model, i);
+        const QString name = DisplayName(checkModel, i);
         if (pending > 0)
             setBusyProgress(0.05 + 0.25 * static_cast<double>(compiled) / pending);
         m_precheckProgress = QString::fromUtf8("正在编译 %1（%2/%3）…")
@@ -1425,15 +1469,21 @@ void QmlAppController::ensureModelsCompiledForPrecheck() {
         emit precheckStateChanged();
         QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
 
+        if (m_precheckCancelFlag && m_precheckCancelFlag->load()) break;
+        if (i >= static_cast<int>(m_snapshot.models.size())) break;
+        SessionModelSnapshot& model = m_snapshot.models[static_cast<size_t>(i)];
         const CompileResult result = compileSnapshotModel(model, i);
-        if (result.success) {
-            model.status = QString::fromUtf8("已加载");
-            model.lastUserHarnessDll = QString::fromUtf8(result.dllPath.c_str());
-            appendLog(QString::fromUtf8("编译成功：%1").arg(name));
-        } else {
-            model.status = QString::fromUtf8("编译失败");
-            model.lastUserHarnessDll.clear();
-            appendLog(QString::fromUtf8("编译失败：%1").arg(name));
+        if (i < static_cast<int>(m_snapshot.models.size())) {
+            SessionModelSnapshot& target = m_snapshot.models[static_cast<size_t>(i)];
+            if (result.success) {
+                target.status = QString::fromUtf8("已加载");
+                target.lastUserHarnessDll = QString::fromUtf8(result.dllPath.c_str());
+                appendLog(QString::fromUtf8("编译成功：%1").arg(name));
+            } else {
+                target.status = QString::fromUtf8("编译失败");
+                target.lastUserHarnessDll.clear();
+                appendLog(QString::fromUtf8("编译失败：%1").arg(name));
+            }
         }
         emit logsChanged();
         ++compiled;
@@ -1506,9 +1556,14 @@ void QmlAppController::runSelectedMultiObject(
         row.insert(QStringLiteral("baselineReturn"), object.baselineReturnCode);
         row.insert(QStringLiteral("interleavedReturn"), object.interleavedReturnCode);
         row.insert(QStringLiteral("detail"), QString::fromUtf8(object.detail.c_str()));
+        const bool complete =
+            static_cast<int>(object.baselineTrajectory.size()) == config.stepCount
+            && static_cast<int>(object.interleavedTrajectory.size()) == config.stepCount;
         const bool passed = !object.exceptionOccurred
             && object.baselineReturnCode == 0
             && object.interleavedReturnCode == 0
+            && complete
+            && std::isfinite(object.maxPositionDeviation)
             && object.maxPositionDeviation <= config.tolerance;
         row.insert(QStringLiteral("state"), passed ? QString::fromUtf8("通过")
                                                     : QString::fromUtf8("异常"));
@@ -1663,9 +1718,14 @@ void QmlAppController::runFleetMultiObject(double tolerance, int schedule) {
         row.insert(QStringLiteral("baselineReturn"), detail.baselineReturnCode);
         row.insert(QStringLiteral("interleavedReturn"), detail.interleavedReturnCode);
         row.insert(QStringLiteral("detail"), QString::fromUtf8(detail.detail.c_str()));
+        const bool complete =
+            static_cast<int>(detail.baselineTrajectory.size()) == config.stepCount
+            && static_cast<int>(detail.interleavedTrajectory.size()) == config.stepCount;
         const bool passed = !detail.exceptionOccurred
             && detail.baselineReturnCode == 0
             && detail.interleavedReturnCode == 0
+            && complete
+            && std::isfinite(detail.maxPositionDeviation)
             && detail.maxPositionDeviation <= config.tolerance;
         row.insert(QStringLiteral("state"), passed ? QString::fromUtf8("通过")
                                                     : QString::fromUtf8("异常"));
@@ -1784,8 +1844,8 @@ void QmlAppController::compileAllModelsInQml(const QString& currentCode) {
     QString allLog;
     const int total = static_cast<int>(m_snapshot.models.size());
     for (int i = 0; i < total; ++i) {
-        SessionModelSnapshot& model = m_snapshot.models[static_cast<size_t>(i)];
-        const QString name = DisplayName(model, i);
+        if (i >= static_cast<int>(m_snapshot.models.size())) break;
+        const QString name = DisplayName(m_snapshot.models[static_cast<size_t>(i)], i);
         m_configurationMessage = QString::fromUtf8("正在编译 %1（%2/%3）…")
             .arg(name).arg(i + 1).arg(m_snapshot.models.size());
         // 按型号推进进度：当前型号开始时占其时间片的 20%，避免进度条长时间不动。
@@ -1795,6 +1855,8 @@ void QmlAppController::compileAllModelsInQml(const QString& currentCode) {
         emit logsChanged();
         QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
 
+        if (i >= static_cast<int>(m_snapshot.models.size())) break;
+        SessionModelSnapshot& model = m_snapshot.models[static_cast<size_t>(i)];
         if (model.packageDir.trimmed().isEmpty() || model.headerPaths.isEmpty()) {
             model.status = QString::fromUtf8("失败:无头文件");
             model.lastUserHarnessDll.clear();
@@ -1816,16 +1878,19 @@ void QmlAppController::compileAllModelsInQml(const QString& currentCode) {
         allLog += QStringLiteral("===== %1 =====\n").arg(name);
         allLog += QString::fromUtf8(result.log.c_str()).trimmed();
         allLog += QStringLiteral("\n\n");
-        if (result.success) {
-            model.status = QString::fromUtf8("已加载");
-            model.lastUserHarnessDll = QString::fromUtf8(result.dllPath.c_str());
-            ++succeeded;
-            appendLog(QString::fromUtf8("编译成功：%1").arg(name));
-        } else {
-            model.status = QString::fromUtf8("编译失败");
-            model.lastUserHarnessDll.clear();
-            lastFailure = QString::fromUtf8("%1 编译失败").arg(name);
-            appendLog(QString::fromUtf8("编译失败：%1").arg(name));
+        if (i < static_cast<int>(m_snapshot.models.size())) {
+            SessionModelSnapshot& target = m_snapshot.models[static_cast<size_t>(i)];
+            if (result.success) {
+                target.status = QString::fromUtf8("已加载");
+                target.lastUserHarnessDll = QString::fromUtf8(result.dllPath.c_str());
+                ++succeeded;
+                appendLog(QString::fromUtf8("编译成功：%1").arg(name));
+            } else {
+                target.status = QString::fromUtf8("编译失败");
+                target.lastUserHarnessDll.clear();
+                lastFailure = QString::fromUtf8("%1 编译失败").arg(name);
+                appendLog(QString::fromUtf8("编译失败：%1").arg(name));
+            }
         }
         emit logsChanged();
         setBusyProgress(static_cast<double>(i + 1) / total);
@@ -2158,30 +2223,43 @@ void QmlAppController::runPrecheck() {
         }
     }
 
+    // 先创建取消标记，确保预检前自动编译阶段也可响应取消。
+    m_precheckCancelFlag = std::make_shared<std::atomic<bool>>(false);
+    auto cancelFlag = m_precheckCancelFlag;
+
     // 一键预检不再要求先手动编译：缺少 DLL 的型号在此自动编译一次，
     // 同一份对象代码同时覆盖预检、压测、并发与多对象测试。
     ensureModelsCompiledForPrecheck();
+    if (cancelFlag && cancelFlag->load()) {
+        m_precheckRunning = false;
+        m_precheckCancelling = false;
+        m_precheckCancelFlag.reset();
+        setBusyProgress(-1.0);
+        m_precheckProgress = QString::fromUtf8("预检已取消");
+        emit precheckStateChanged();
+        emit precheckFinished();
+        return;
+    }
     setBusyProgress(0.30);
 
-    m_precheckCancelFlag = std::make_shared<std::atomic<bool>>(false);
-    auto cancelFlag = m_precheckCancelFlag;
+    const QPointer<QmlAppController> self(this);
     const SessionSnapshot snapshot = m_snapshot;
-    QThread* thread = QThread::create([this, snapshot, cancelFlag]() {
+    QThread* thread = QThread::create([self, snapshot, cancelFlag]() {
         QmlPrecheckResult result;
         bool unexpectedError = false;
         try {
             result = QmlPrecheckRunner::Run(
-                snapshot, [this, cancelFlag](const QString& text) {
-                    if (cancelFlag && cancelFlag->load()) return;
-                    QMetaObject::invokeMethod(this, [this, text]() {
-                        if (m_precheckCancelling) return;
-                        m_precheckProgress = text;
+                snapshot, [self, cancelFlag](const QString& text) {
+                    if (!self || (cancelFlag && cancelFlag->load())) return;
+                    QMetaObject::invokeMethod(self.data(), [self, text]() {
+                        if (!self || self->m_precheckCancelling) return;
+                        self->m_precheckProgress = text;
                         // 预检阶段无法预知总步数，按回调次数在 30%~95% 之间单调推进。
-                        if (m_busyProgress >= 0.0 && m_busyProgress < 0.95)
-                            setBusyProgress(qMin(0.95, m_busyProgress + 0.06));
-                        appendLog(text);
-                        emit logsChanged();
-                        emit precheckStateChanged();
+                        if (self->m_busyProgress >= 0.0 && self->m_busyProgress < 0.95)
+                            self->setBusyProgress(qMin(0.95, self->m_busyProgress + 0.06));
+                        self->appendLog(text);
+                        emit self->logsChanged();
+                        emit self->precheckStateChanged();
                     }, Qt::QueuedConnection);
                 },
                 [cancelFlag]() {
@@ -2195,49 +2273,51 @@ void QmlAppController::runPrecheck() {
             result.error = QString::fromUtf8("预检过程发生未知异常");
         }
 
+        if (!self) return;
         const bool wasCancelled = cancelFlag && cancelFlag->load();
-        QMetaObject::invokeMethod(this, [this, result, wasCancelled, unexpectedError]() {
-            m_precheckRunning = false;
-            m_precheckCancelling = false;
-            setBusyProgress(-1.0);
+        QMetaObject::invokeMethod(self.data(), [self, result, wasCancelled, unexpectedError]() {
+            if (!self) return;
+            self->m_precheckRunning = false;
+            self->m_precheckCancelling = false;
+            self->setBusyProgress(-1.0);
             if (wasCancelled) {
-                m_precheckProgress = QString::fromUtf8("预检已取消");
-                emit precheckStateChanged();
-                emit precheckFinished();
+                self->m_precheckProgress = QString::fromUtf8("预检已取消");
+                emit self->precheckStateChanged();
+                emit self->precheckFinished();
                 return;
             }
             if (!unexpectedError) {
-                m_resultModels = result.models;
-                m_resultConcurrency = result.concurrency;
-                m_resultHeaderConflicts = result.headerConflicts;
-                m_resultMultiObject = result.multiObject;
-                m_resultItems = EnrichResultItems(result.items);
-                m_resultPassCount = result.passCount;
-                m_resultWarnCount = result.warnCount;
-                m_resultFailCount = result.failCount;
-                m_resultPendingCount = result.pendingCount;
-                m_resultTimestamp = result.timestamp;
-                m_resultOverallPass = result.overallPass;
-                m_cachedReportPath = QDir::toNativeSeparators(result.reportPath);
-                m_receivedResultCurrentRun = !result.items.isEmpty();
+                self->m_resultModels = result.models;
+                self->m_resultConcurrency = result.concurrency;
+                self->m_resultHeaderConflicts = result.headerConflicts;
+                self->m_resultMultiObject = result.multiObject;
+                self->m_resultItems = EnrichResultItems(result.items);
+                self->m_resultPassCount = result.passCount;
+                self->m_resultWarnCount = result.warnCount;
+                self->m_resultFailCount = result.failCount;
+                self->m_resultPendingCount = result.pendingCount;
+                self->m_resultTimestamp = result.timestamp;
+                self->m_resultOverallPass = result.overallPass;
+                self->m_cachedReportPath = QDir::toNativeSeparators(result.reportPath);
+                self->m_receivedResultCurrentRun = !result.items.isEmpty();
             } else {
-                m_receivedResultCurrentRun = false;
+                self->m_receivedResultCurrentRun = false;
             }
-            if (m_receivedResultCurrentRun) {
-                m_precheckProgress = QString::fromUtf8("预检完成");
-                m_precheckError = result.error;
-                saveResultSnapshot();
-                archiveCurrentReport();
-                loadReportHistory();
+            if (self->m_receivedResultCurrentRun) {
+                self->m_precheckProgress = QString::fromUtf8("预检完成");
+                self->m_precheckError = result.error;
+                self->saveResultSnapshot();
+                self->archiveCurrentReport();
+                self->loadReportHistory();
             } else {
-                m_precheckProgress = QString::fromUtf8("预检未能生成结果");
-                m_precheckError = result.error.isEmpty()
+                self->m_precheckProgress = QString::fromUtf8("预检未能生成结果");
+                self->m_precheckError = result.error.isEmpty()
                     ? QString::fromUtf8("本次预检没有生成结果，请检查型号配置。")
                     : result.error;
             }
-            emit resultsChanged();
-            emit precheckStateChanged();
-            emit precheckFinished();
+            emit self->resultsChanged();
+            emit self->precheckStateChanged();
+            emit self->precheckFinished();
         }, Qt::QueuedConnection);
     });
     m_precheckThread = thread;

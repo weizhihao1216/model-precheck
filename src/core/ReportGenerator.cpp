@@ -485,8 +485,8 @@ std::string ReportGenerator::GenerateHtml(const CombinedPrecheckReport& report) 
              << " ms | <b>内存变化:</b> "
              << PlainDecimal(report.multiObjectReport.memoryDeltaMB) << " MB</p>\n"
              << "    <p class=\"" << (report.multiObjectReport.verdict == "PASS" ? "pass" : "fail")
-             << "\">" << report.multiObjectReport.verdict << " — "
-             << report.multiObjectReport.summary << "</p>\n";
+             << "\">" << EscapeHtml(report.multiObjectReport.verdict) << " — "
+             << EscapeHtml(report.multiObjectReport.summary) << "</p>\n";
     }
     html << "  </div>\n\n";
 
@@ -1098,18 +1098,21 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
 
     };
 
-    emitConcSection("10. 多型号并行（多路径 DLL × 各型号数量）",
+    emitConcSection("9. 多型号并行（多路径 DLL × 各型号数量）",
                     fleetReport.multiModelReport, multiModelRan);
-    emitConcSection("11. 多线程稳定性（并行 UserMain）",
+    emitConcSection("10. 多线程稳定性（并行 UserMain）",
                     fleetReport.multiThreadReport, multiThreadRan);
 
-    html << "  <h2>12. 单线程多对象基线/交错测试</h2>\n";
+    html << "  <h2>11. 单线程多对象基线/交错测试</h2>\n";
     if (fleetReport.multiObjectReports.empty()) {
         html << "  <div class=\"card\"><p class=\"warn\">未完成多对象接口映射</p></div>\n";
     }
     for (const auto& model : fleetReport.multiObjectReports) {
         html << "  <div class=\"model-section\"><h3>型号: " << EscapeHtml(model.modelName) << "</h3>\n";
-        if (model.configured) {
+        const bool hasMappingMeta = model.configured
+            && (!model.mappingProfile.dllPath.empty()
+                || !model.mappingProfile.createFunction.functionName.empty());
+        if (hasMappingMeta) {
             const auto& mapping = model.mappingProfile;
             html << "    <div class=\"card\"><p><b>DLL:</b> <code>"
                  << EscapeHtml(mapping.dllPath) << "</code></p><p><b>头文件:</b> <code>"
@@ -1156,7 +1159,7 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
         html << "  </div>\n";
     }
 
-    html << "  <h2>13. 跨型号单线程对象交错</h2>\n";
+    html << "  <h2>12. 跨型号单线程对象交错</h2>\n";
     {
         const auto& fleetMo = fleetReport.fleetMultiObjectReport;
         if (fleetMo.verdict.empty()) {
@@ -1193,8 +1196,8 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
         }
     }
 
-    // 11. 日志
-    html << "  <h2>14. 预检过程日志追踪</h2>\n"
+    // 13. 日志
+    html << "  <h2>13. 预检过程日志追踪</h2>\n"
          << "  <div class=\"log-box\">\n";
     bool anyLog = false;
     for (const auto& m : fleetReport.modelReports) {

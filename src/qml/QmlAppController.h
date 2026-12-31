@@ -11,6 +11,7 @@
 #include <atomic>
 #include <vector>
 
+#include "core/PackageScanner.h"
 #include "core/SessionStore.h"
 
 class QThread;
@@ -27,6 +28,7 @@ class QmlAppController : public QObject {
     Q_PROPERTY(QString nextActionDetail READ nextActionDetail NOTIFY dashboardChanged)
     Q_PROPERTY(QString sessionLabel READ sessionLabel NOTIFY dashboardChanged)
     Q_PROPERTY(int selectedModelIndex READ selectedModelIndex NOTIFY modelDetailsChanged)
+    Q_PROPERTY(int modelSyncRevision READ modelSyncRevision NOTIFY modelDetailsChanged)
     Q_PROPERTY(QString selectedModelName READ selectedModelName NOTIFY modelDetailsChanged)
     Q_PROPERTY(QString selectedPackageDir READ selectedPackageDir NOTIFY modelDetailsChanged)
     Q_PROPERTY(QString selectedUserMain READ selectedUserMain NOTIFY modelDetailsChanged)
@@ -74,6 +76,7 @@ class QmlAppController : public QObject {
     Q_PROPERTY(QVariantList reportHistory READ reportHistory NOTIFY resultsChanged)
     Q_PROPERTY(int reportHistoryCount READ reportHistoryCount NOTIFY resultsChanged)
     Q_PROPERTY(bool precheckRunning READ precheckRunning NOTIFY precheckStateChanged)
+    Q_PROPERTY(bool precheckCancelling READ precheckCancelling NOTIFY precheckStateChanged)
     Q_PROPERTY(QString precheckProgress READ precheckProgress NOTIFY precheckStateChanged)
     Q_PROPERTY(QStringList logLines READ logLines NOTIFY logsChanged)
     Q_PROPERTY(int logCount READ logCount NOTIFY logsChanged)
@@ -108,6 +111,7 @@ public:
     QString nextActionDetail() const { return m_nextActionDetail; }
     QString sessionLabel() const { return m_sessionLabel; }
     int selectedModelIndex() const { return m_selectedModelIndex; }
+    int modelSyncRevision() const { return m_modelSyncRevision; }
     QString selectedModelName() const;
     QString selectedPackageDir() const;
     QString selectedUserMain() const;
@@ -153,6 +157,7 @@ public:
     QVariantList reportHistory() const { return m_reportHistory; }
     int reportHistoryCount() const { return m_reportHistory.size(); }
     bool precheckRunning() const { return m_precheckRunning; }
+    bool precheckCancelling() const { return m_precheckCancelling; }
     QString precheckProgress() const { return m_precheckProgress; }
     QStringList logLines() const { return m_logLines; }
     int logCount() const { return m_logLines.size(); }
@@ -244,6 +249,11 @@ signals:
     void restoreStateChanged();
 
 private:
+    bool isAnyTaskBusy() const {
+        return m_precheckRunning || m_compileBusy || m_specialtyBusy || m_multiObjectBusy;
+    }
+    const ModelPackageFiles& scanPackageCached(const QString& packageDir) const;
+    void invalidatePackageScanCache() const;
     bool saveSnapshot();
     SessionModelSnapshot* selectedSnapshotModel();
     const SessionModelSnapshot* selectedSnapshotModel() const;
@@ -277,6 +287,7 @@ private:
     SessionSnapshot m_snapshot;
     bool m_hasSnapshot = false;
     int m_selectedModelIndex = -1;
+    int m_modelSyncRevision = 0;
     QString m_configurationMessage;
     QString m_compileLog;
     bool m_compileBusy = false;
@@ -334,6 +345,9 @@ private:
     bool m_restorePending = false;
     mutable QStringList m_cachedHeaderSymbolsPaths;
     mutable QStringList m_cachedHeaderSymbols;
+    mutable QString m_cachedScanDir;
+    mutable ModelPackageFiles m_cachedScanFiles;
+    mutable bool m_hasCachedScan = false;
 };
 
 #endif // QML_APP_CONTROLLER_H

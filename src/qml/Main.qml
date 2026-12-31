@@ -166,7 +166,11 @@ ApplicationWindow {
                 text: qsTr("▶  一键预检")
                 implicitWidth: 132
                 implicitHeight: 40
-                enabled: appController.modelCount > 0 && appController.pendingCount === 0
+                enabled: appController.modelCount > 0
+                         && !appController.precheckRunning
+                         && !appController.compileBusy
+                         && !appController.specialtyBusy
+                         && !appController.multiObjectBusy
                 onClicked: appController.runPrecheck()
                 contentItem: Text {
                     text: parent.text
@@ -2154,7 +2158,7 @@ ApplicationWindow {
 
     Popup {
         id: configurationPopup
-        property int lastSyncedModelIndex: -1
+        property int lastSyncedModelRevision: -1
         x: window.navSidebarWidth
         y: 0
         width: window.width - x
@@ -3424,7 +3428,7 @@ ApplicationWindow {
             if (appController.selectedModelIndex < 0 && appController.modelCount > 0)
                 appController.selectModel(0)
             codeEditor.text = appController.selectedUserMain
-            configurationPopup.lastSyncedModelIndex = appController.selectedModelIndex
+            configurationPopup.lastSyncedModelRevision = appController.modelSyncRevision
             runtimeStepsBox.value = appController.selectedMultiObjectSteps
             runtimeDtField.text = String(appController.selectedMultiObjectDt)
         }
@@ -3432,7 +3436,7 @@ ApplicationWindow {
         Connections {
             target: appController
             onModelDetailsChanged: {
-                if (appController.selectedModelIndex !== configurationPopup.lastSyncedModelIndex) {
+                if (appController.modelSyncRevision !== configurationPopup.lastSyncedModelRevision) {
                     if (codeScroll && codeScroll.contentItem) {
                         codeScroll.contentItem.contentY = 0
                         codeScroll.contentItem.contentX = 0
@@ -7618,14 +7622,17 @@ ApplicationWindow {
         logLine: appController.lastLogLine
         progress: appController.compileBusy || appController.precheckRunning
                   ? appController.busyProgress : -1
+        cancellable: appController.precheckRunning
+        cancelling: appController.precheckCancelling
+        onCancelRequested: appController.cancelPrecheck()
     }
 
     Connections {
         target: appController
         onModelDetailsChanged: {
-            if (appController.selectedModelIndex !== configurationPopup.lastSyncedModelIndex) {
+            if (appController.modelSyncRevision !== configurationPopup.lastSyncedModelRevision) {
                 codeEditor.text = appController.selectedUserMain
-                configurationPopup.lastSyncedModelIndex = appController.selectedModelIndex
+                configurationPopup.lastSyncedModelRevision = appController.modelSyncRevision
             } else if (!codeEditor.activeFocus && codeEditor.text.length === 0
                        && appController.selectedUserMain.length > 0) {
                 codeEditor.text = appController.selectedUserMain

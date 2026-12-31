@@ -33,6 +33,20 @@ QString displayName(const SessionModelSnapshot& model, int index) {
         ? QString::fromUtf8("型号 %1").arg(index + 1) : model.name.trimmed();
 }
 
+std::vector<std::string> effectiveHeaderPaths(const SessionModelSnapshot& model,
+                                               const ModelPackageFiles& pkg) {
+    if (!model.headerPaths.isEmpty()) {
+        std::vector<std::string> selected;
+        for (const QString& path : model.headerPaths) {
+            if (QFileInfo::exists(path)) {
+                selected.push_back(u8(QDir::toNativeSeparators(path)));
+            }
+        }
+        if (!selected.empty()) return selected;
+    }
+    return pkg.allHeaderFiles;
+}
+
 std::string pickHeader(const ModelPackageFiles& package, const std::string& dllPath) {
     if (package.allHeaderFiles.empty()) return {};
     const QString base = QFileInfo(qstr(dllPath)).completeBaseName().toLower();
@@ -103,11 +117,13 @@ DualBuildPrecheckReport inspectModel(const SessionModelSnapshot& model, int inde
     result.releaseBuildSummary = build.releaseSummary;
     result.debugBuildSummary = build.debugSummary;
 
+    const std::vector<std::string> activeHeaders =
+        effectiveHeaderPaths(model, result.packageFiles);
     std::vector<std::string> declarations;
     std::vector<std::string> exports;
     InterfaceMapping mapping = InterfaceMapping::DefaultSingleton();
     bool hasSuggestedMapping = false;
-    for (const std::string& path : result.packageFiles.allHeaderFiles) {
+    for (const std::string& path : activeHeaders) {
         HeaderAnalysisReport header = HeaderAnalyzer::AnalyzeHeader(path);
         if (header.overallPass) ++result.passedHeaderCount;
         declarations.insert(declarations.end(), header.declaredFunctions.begin(),
@@ -118,8 +134,7 @@ DualBuildPrecheckReport inspectModel(const SessionModelSnapshot& model, int inde
         }
         result.headerReports.push_back(std::move(header));
     }
-    result.headerConflictReport =
-        HeaderAnalyzer::AnalyzeHeaderSet(result.packageFiles.allHeaderFiles);
+    result.headerConflictReport = HeaderAnalyzer::AnalyzeHeaderSet(activeHeaders);
     for (const std::string& path : result.packageFiles.allLibFiles) {
         LibAnalysisReport library = LibAnalyzer::AnalyzeLib(path);
         if (library.overallPass) ++result.passedLibCount;
@@ -127,7 +142,7 @@ DualBuildPrecheckReport inspectModel(const SessionModelSnapshot& model, int inde
         result.libReports.push_back(std::move(library));
     }
 
-    int loadedReleaseDlls = 0;
+    int passedReleaseDlls = 0;
     for (const std::string& path : result.packageFiles.allDllFiles) {
         const bool debug = std::find(result.packageFiles.debugDllFiles.begin(),
                                      result.packageFiles.debugDllFiles.end(), path)
@@ -137,21 +152,20 @@ DualBuildPrecheckReport inspectModel(const SessionModelSnapshot& model, int inde
             result.packageDir, mapping, debug);
         dll.headerConflictReport = result.headerConflictReport;
         if (dll.overallPass) ++result.passedDllCount;
-        if (!debug && dll.loadReport.isLoaded) ++loadedReleaseDlls;
+        if (!debug && dll.overallPass) ++passedReleaseDlls;
         for (const ExportedSymbolInfo& symbol : dll.peReport.exportedSymbols)
             exports.push_back(symbol.name);
         result.dllReports.push_back(std::move(dll));
     }
     result.consistencyReport = HeaderAnalyzer::VerifyConsistency(declarations, exports);
 
-    const bool headersPass = result.packageFiles.allHeaderFiles.empty()
-        || result.passedHeaderCount == static_cast<int>(result.packageFiles.allHeaderFiles.size());
+    const bool headersPass = activeHeaders.empty()
+        || result.passedHeaderCount == static_cast<int>(activeHeaders.size());
     const bool librariesPass = result.packageFiles.allLibFiles.empty()
         || result.passedLibCount == static_cast<int>(result.packageFiles.allLibFiles.size());
     const bool dllsPass = !result.packageFiles.releaseDllFiles.empty()
-        ? loadedReleaseDlls == static_cast<int>(result.packageFiles.releaseDllFiles.size())
-        : (result.packageFiles.allDllFiles.empty()
-           || result.passedDllCount == static_cast<int>(result.packageFiles.allDllFiles.size()));
+        && passedReleaseDlls == static_cast<int>(result.packageFiles.releaseDllFiles.size())
+        && result.passedDllCount == static_cast<int>(result.packageFiles.allDllFiles.size());
     result.overallPass = result.packageFiles.layoutValid() && headersPass && librariesPass
         && dllsPass && result.headerConflictReport.overallPass;
     return result;
@@ -179,6 +193,10 @@ void applyRuntimeReports(FleetSessionReport& fleet, const SessionSnapshot& snaps
     bool firstPerf = true;
     double weightedTime = 0.0;
     const int runs = qBound(1, snapshot.perfSteps, 100);
+    if (progress && snapshot.perfSteps > runs) {
+        progress(QString::fromUtf8("一键预检性能抽样次数已限制为 %1 次（设置值 %2）")
+            .arg(runs).arg(snapshot.perfSteps));
+    }
     for (int h = 0; h < static_cast<int>(harnesses.size()); ++h) {
         if (isAborted && isAborted()) return;
         const int modelIndex = indexes[static_cast<size_t>(h)];
@@ -231,10 +249,13 @@ void applyRuntimeReports(FleetSessionReport& fleet, const SessionSnapshot& snaps
         if (ran) harness->FetchTrajectory(samples);
         std::vector<WeaponModelOutput> history;
         history.reserve(samples.size());
-        for (const TrajectorySample& sample : samples) {
+        const double stepDt = snapshot.models[static_cast<size_t>(modelIndex)].multiObjectDt > 0.0
+            ? snapshot.models[static_cast<size_t>(modelIndex)].multiObjectDt : 0.02;
+        for (size_t idx = 0; idx < samples.size(); ++idx) {
             WeaponModelOutput output{};
-            output.lat = sample.lat;
-            output.lon = sample.lon;
+            output.sim_time = static_cast<double>(idx) * stepDt;
+            output.lat = samples[idx].lat;
+            output.lon = samples[idx].lon;
             history.push_back(output);
         }
         TrajectoryVerificationReport trajectory = FunctionalVerifier::VerifyTrajectory(history);
@@ -287,16 +308,36 @@ void applyRuntimeReports(FleetSessionReport& fleet, const SessionSnapshot& snaps
         threads.exceptionCount += current.exceptionCount;
         threads.crashed = threads.crashed || current.crashed;
         threads.multiThreadSafe = threads.multiThreadSafe && current.multiThreadSafe;
+        const int modelIndex = indexes[static_cast<size_t>(h)];
+        const std::string modelLabel = u8(displayName(snapshot.models[static_cast<size_t>(modelIndex)], modelIndex));
         for (ConcurrencyThreadResult item : current.threadResults) {
-            const int modelIndex = indexes[static_cast<size_t>(h)];
-            item.modelName = u8(displayName(snapshot.models[static_cast<size_t>(modelIndex)], modelIndex));
+            item.modelName = modelLabel;
             threads.threadResults.push_back(std::move(item));
+        }
+        for (const std::string& logMsg : current.logMessages) {
+            threads.logMessages.push_back("[" + modelLabel + "] " + logMsg);
         }
         if (current.verdict == "FAIL"
             || (current.verdict == "WARNING" && threads.verdict == "PASS"))
             threads.verdict = current.verdict;
     }
-    threads.summary = "已完成全部已编译型号的多线程 UserMain 测试";
+    if (threads.exceptionCount > 0) {
+        threads.summary = "多线程执行 UserMain 时发生 SEH 崩溃/硬件异常（异常 "
+            + std::to_string(threads.exceptionCount) + "，竞态 "
+            + std::to_string(threads.dataRaceCount) + "，返回失败 "
+            + std::to_string(threads.userFailCount) + "）";
+    } else if (threads.dataRaceCount > 0) {
+        threads.summary = "检测到多线程数据竞态：并发输出与基准不一致（竞态 "
+            + std::to_string(threads.dataRaceCount) + "，返回失败 "
+            + std::to_string(threads.userFailCount) + "）";
+    } else if (threads.userFailCount > 0) {
+        threads.summary = "部分多线程 UserMain 返回失败码（失败 "
+            + std::to_string(threads.userFailCount) + " / 总线程 "
+            + std::to_string(threads.workerCount) + "）";
+    } else {
+        threads.summary = "全部已编译型号多线程 UserMain 通过且无状态串扰（总线程 "
+            + std::to_string(threads.workerCount) + "）";
+    }
     fleet.multiThreadReport = std::move(threads);
 
     // 多线程与多型号并行阶段结论
@@ -316,6 +357,7 @@ void applyMultiObjectReports(FleetSessionReport& fleet, const SessionSnapshot& s
     std::vector<std::unique_ptr<MultiObjectHarness>> loaded;
     std::vector<int> loadedIndexes;
     for (int i = 0; i < static_cast<int>(snapshot.models.size()); ++i) {
+        if (isAborted && isAborted()) return;
         const SessionModelSnapshot& model = snapshot.models[static_cast<size_t>(i)];
         if (progress) progress(QString::fromUtf8("单线程多对象：%1").arg(displayName(model, i)));
         ModelMultiObjectReport named;
@@ -356,6 +398,16 @@ void applyMultiObjectReports(FleetSessionReport& fleet, const SessionSnapshot& s
     if (progress) progress(QString::fromUtf8("跨型号对象交错检查"));
     FleetMultiObjectTestConfig config;
     config.randomSeed = 20260903u;
+    if (!loadedIndexes.empty()) {
+        const SessionModelSnapshot& firstModel =
+            snapshot.models[static_cast<size_t>(loadedIndexes.front())];
+        config.stepCount = qBound(1, firstModel.multiObjectSteps, 100000);
+        config.stepDt = firstModel.multiObjectDt > 0.0 ? firstModel.multiObjectDt : 0.02;
+        config.tolerance = firstModel.multiObjectTolerance > 0.0
+            ? firstModel.multiObjectTolerance : kDefaultMultiObjectTolerance;
+        config.schedule = static_cast<MultiObjectSchedule>(
+            qBound(0, firstModel.multiObjectSchedule, 2));
+    }
     for (int h = 0; h < static_cast<int>(loaded.size()); ++h) {
         const SessionModelSnapshot& model = snapshot.models[static_cast<size_t>(loadedIndexes[static_cast<size_t>(h)])];
         if (!loaded[static_cast<size_t>(h)]->SupportsObjectSession()) continue;
@@ -710,9 +762,11 @@ QmlPrecheckResult QmlPrecheckRunner::Run(const SessionSnapshot& snapshot,
         fleet.modelReports.push_back(std::move(report));
     }
     std::vector<std::string> allHeaders;
-    for (const DualBuildPrecheckReport& model : fleet.modelReports)
-        allHeaders.insert(allHeaders.end(), model.packageFiles.allHeaderFiles.begin(),
-                          model.packageFiles.allHeaderFiles.end());
+    for (size_t i = 0; i < fleet.modelReports.size() && i < snapshot.models.size(); ++i) {
+        const std::vector<std::string> modelHeaders =
+            effectiveHeaderPaths(snapshot.models[i], fleet.modelReports[i].packageFiles);
+        allHeaders.insert(allHeaders.end(), modelHeaders.begin(), modelHeaders.end());
+    }
     fleet.crossModelHeaderConflictReport = HeaderAnalyzer::AnalyzeHeaderSet(allHeaders);
     if (isAborted && isAborted()) {
         output.error = QString::fromUtf8("预检已取消。");

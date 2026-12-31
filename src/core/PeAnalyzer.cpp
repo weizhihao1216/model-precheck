@@ -7,6 +7,7 @@
 #include <fstream>
 #include <algorithm>
 #include <iostream>
+#include <limits>
 #include <sstream>
 
 
@@ -25,8 +26,12 @@ static DWORD RvaToFileOffset(DWORD rva, PIMAGE_SECTION_HEADER pSectionHeader, WO
         DWORD vSize = pSectionHeader[i].Misc.VirtualSize;
         if (vSize == 0) vSize = pSectionHeader[i].SizeOfRawData;
 
-        if (rva >= vAddr && rva < vAddr + vSize) {
-            return rva - vAddr + pSectionHeader[i].PointerToRawData;
+        if (rva >= vAddr) {
+            const DWORD delta = rva - vAddr;
+            if (delta < vSize && delta < pSectionHeader[i].SizeOfRawData
+                && pSectionHeader[i].PointerToRawData <= (std::numeric_limits<DWORD>::max)() - delta) {
+                return pSectionHeader[i].PointerToRawData + delta;
+            }
         }
     }
     return 0;
@@ -79,6 +84,11 @@ PeAnalysisReport PeAnalyzer::AnalyzeDll(const std::string& dllPath,
     }
     if (!file.read(buffer.data(), static_cast<std::streamsize>(fileSize))) {
         report.logMessages.push_back("ERROR: Failed to read binary content from DLL.");
+        return report;
+    }
+
+    if (fileSize < sizeof(IMAGE_DOS_HEADER)) {
+        report.logMessages.push_back("ERROR: Invalid PE file (smaller than DOS header).");
         return report;
     }
 

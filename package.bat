@@ -23,13 +23,23 @@ if %ERRORLEVEL% neq 0 (
 )
 
 REM 2. Discover Qt 5.14.2 x64 (vc143) strictly via Environment Variables (NO hardcoded paths)
+REM Priority:
+REM   1. Optional explicit path argument
+REM   2. %QTDIR% or %Qt5_DIR% matching 5.14
+REM   3. %ThirdPart%\Qt5.14\vc143\x64 or %THIRDPARTY%\Qt5.14\vc143\x64
+REM   4. Fallback: %QTDIR% or %Qt5_DIR% without version filter
 set "QT_DIR="
 if not "%~1"=="" if exist "%~1\bin\windeployqt.exe" set "QT_DIR=%~1"
-if not defined QT_DIR if defined ThirdPart if exist "%ThirdPart%\Qt5.14\vc143\x64\bin\windeployqt.exe" set "QT_DIR=%ThirdPart%\Qt5.14\vc143\x64"
-if not defined QT_DIR if defined THIRDPARTY if exist "%THIRDPARTY%\Qt5.14\vc143\x64\bin\windeployqt.exe" set "QT_DIR=%THIRDPARTY%\Qt5.14\vc143\x64"
 if not defined QT_DIR if defined QTDIR if exist "%QTDIR%\bin\windeployqt.exe" (
     echo %QTDIR% | findstr /I "5.14" >nul && set "QT_DIR=%QTDIR%"
 )
+if not defined QT_DIR if defined Qt5_DIR if exist "%Qt5_DIR%\bin\windeployqt.exe" (
+    echo %Qt5_DIR% | findstr /I "5.14" >nul && set "QT_DIR=%Qt5_DIR%"
+)
+if not defined QT_DIR if defined ThirdPart if exist "%ThirdPart%\Qt5.14\vc143\x64\bin\windeployqt.exe" set "QT_DIR=%ThirdPart%\Qt5.14\vc143\x64"
+if not defined QT_DIR if defined THIRDPARTY if exist "%THIRDPARTY%\Qt5.14\vc143\x64\bin\windeployqt.exe" set "QT_DIR=%THIRDPARTY%\Qt5.14\vc143\x64"
+if not defined QT_DIR if defined QTDIR if exist "%QTDIR%\bin\windeployqt.exe" set "QT_DIR=%QTDIR%"
+if not defined QT_DIR if defined Qt5_DIR if exist "%Qt5_DIR%\bin\windeployqt.exe" set "QT_DIR=%Qt5_DIR%"
 
 if not defined QT_DIR (
     echo [ERROR] Qt 5.14.2 ^(vc143 x64^) installation not found. Please set %%QTDIR%% or %%ThirdPart%%.

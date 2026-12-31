@@ -439,9 +439,17 @@ PrecheckSummaryBoard PrecheckSummary::BuildFromFleet(const FleetSessionReport& f
             item.consequence = "高负载或加速推演时可能掉帧、超时";
         } else {
             item.state = TestItemState::Fail;
-            item.reason = "实时性 FAIL；Max "
-                + std::to_string(fleet.perfReport.maxTimeMs) + " ms 超出帧预算";
-            item.consequence = "加速推演或高频率 Step 时可能卡顿、超时甚至崩溃";
+            if (fleet.perfReport.encounteredException) {
+                item.reason = "压测执行异常："
+                    + (fleet.perfReport.exceptionLog.empty()
+                        ? std::string("发生 SEH 或返回非 0")
+                        : fleet.perfReport.exceptionLog);
+                item.consequence = "运行时发生 SEH 异常或返回错误码，集成后可能导致仿真崩溃";
+            } else {
+                item.reason = "实时性 FAIL；Max "
+                    + std::to_string(fleet.perfReport.maxTimeMs) + " ms 超出帧预算";
+                item.consequence = "加速推演或高频率 Step 时可能卡顿、超时甚至崩溃";
+            }
         }
         pushItem(board, item);
     }

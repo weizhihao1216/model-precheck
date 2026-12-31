@@ -629,6 +629,39 @@ std::string StripCommentsAndLiterals(const std::string& input) {
     return out;
 }
 
+std::string StripPreprocessorLines(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    bool atLineStart = true;
+    bool inPp = false;
+    for (size_t i = 0; i < text.size(); ++i) {
+        const char ch = text[i];
+        if (inPp) {
+            if (ch == '\n') {
+                size_t p = i;
+                while (p > 0 && text[p - 1] == '\r') --p;
+                if (p == 0 || text[p - 1] != '\\') {
+                    inPp = false;
+                    atLineStart = true;
+                }
+                out.push_back('\n');
+            } else {
+                out.push_back(' ');
+            }
+            continue;
+        }
+        if (atLineStart && ch == '#') {
+            inPp = true;
+            out.push_back(' ');
+            continue;
+        }
+        if (ch == '\n') atLineStart = true;
+        else if (ch != ' ' && ch != '\t' && ch != '\r') atLineStart = false;
+        out.push_back(ch);
+    }
+    return out;
+}
+
 size_t MatchingBrace(const std::string& text, size_t opening) {
     int depth = 0;
     for (size_t i = opening; i < text.size(); ++i) {
@@ -1088,7 +1121,7 @@ HeaderConflictReport HeaderAnalyzer::AnalyzeHeaderSet(
             report.logMessages.push_back("WARN: 冲突分析读取失败: " + path);
             continue;
         }
-        const std::string code = StripCommentsAndLiterals(raw);
+        const std::string code = StripPreprocessorLines(StripCommentsAndLiterals(raw));
 
         CollectTypeDefs(code, path, allTypes, report);
         CollectUsingNamespace(code, path, report);

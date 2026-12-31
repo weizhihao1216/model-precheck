@@ -6,7 +6,8 @@
 #include <QtCore/QTextCodec>
 #include <string>
 
-// Qt5 QString::fromStdString / toStdString use Latin-1 — wrong for UTF-8 Chinese.
+// Qt 5.14 QString::fromStdString / toStdString use UTF-8; qUtf8 / qToUtf8 make the
+// UTF-8 conversion explicit, and qDecodeLog handles mixed UTF-8 / GBK compiler logs.
 // Project sources are compiled with /utf-8; internal std::string text is UTF-8.
 
 #if defined(__cpp_char8_t)

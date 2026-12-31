@@ -296,14 +296,16 @@ std::string FileStemOfPath(const std::string& path) {
 }
 
 /** 独立函数里用 SEH 兜住加载异常（带 C++ 对象的函数不能直接写 __try）。 */
-HMODULE LoadLibraryGuarded(const wchar_t* path) {
+HMODULE LoadLibraryGuarded(const wchar_t* path, DWORD* outSehCode) {
     HMODULE module = nullptr;
+    if (outSehCode) *outSehCode = 0;
     __try {
         module = LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
         if (!module) module = LoadLibraryW(path);
     } __except (FilterSehException(GetExceptionCode())) {
         DWORD code = GetExceptionCode();
         CheckAndResetStackOverflow(code);
+        if (outSehCode) *outSehCode = code;
         module = nullptr;
     }
     return module;
@@ -356,11 +358,19 @@ HMODULE LoadPrivateModuleCopy(const std::string& sourcePath, const std::string& 
         return nullptr;
     }
 
-    HMODULE module = LoadLibraryGuarded(wCopy.c_str());
+    DWORD sehCode = 0;
+    HMODULE module = LoadLibraryGuarded(wCopy.c_str(), &sehCode);
     if (!module) {
+        const DWORD loadErr = GetLastError();
         // 没有加载成功，副本文件可以直接删掉，不必留到下次启动。
         DeleteFileW(wCopy.c_str());
-        if (error) *error = "加载被测模块副本失败, GetLastError=" + std::to_string(GetLastError());
+        if (error) {
+            if (sehCode != 0) {
+                *error = "加载被测模块副本时发生 SEH 异常: " + SehCodeToString(sehCode);
+            } else {
+                *error = "加载被测模块副本失败, GetLastError=" + std::to_string(loadErr);
+            }
+        }
         return nullptr;
     }
 

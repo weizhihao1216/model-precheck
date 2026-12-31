@@ -14,13 +14,16 @@ Popup {
     property int elapsedSeconds: 0
     // 等候进度：0.0~1.0 时在提示行显示完成百分比，负值不显示；绿条统一为往返扫动动画。
     property double progress: -1
+    property bool cancellable: false
+    property bool cancelling: false
+    signal cancelRequested()
 
     parent: Overlay.overlay
     z: 1000
     x: parent ? Math.round((parent.width - width) / 2) : 0
     y: parent ? Math.round((parent.height - height) / 2) : 0
     width: Math.min(520, parent ? parent.width - 80 : 440)
-    height: 280
+    height: cancellable ? 320 : 280
     padding: 28
     modal: true
     focus: true
@@ -125,6 +128,16 @@ Popup {
             color: "#8898aa"
             font.pixelSize: 11
             horizontalAlignment: Text.AlignHCenter
+        }
+        AppButton {
+            Layout.alignment: Qt.AlignHCenter
+            Layout.topMargin: 4
+            implicitWidth: 120
+            implicitHeight: 34
+            visible: overlay.cancellable
+            enabled: !overlay.cancelling
+            text: overlay.cancelling ? qsTr("正在取消…") : qsTr("取消预检")
+            onClicked: overlay.cancelRequested()
         }
 
         Item { Layout.fillHeight: true }
