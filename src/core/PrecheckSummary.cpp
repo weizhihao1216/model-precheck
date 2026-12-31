@@ -209,6 +209,7 @@ PrecheckSummaryBoard PrecheckSummary::BuildFromFleet(const FleetSessionReport& f
     int headerTotal = 0, headerPass = 0;
     int libTotal = 0, libPass = 0;
     int dllTotal = 0, dllPePass = 0, missingDeps = 0;
+    int staticCrtCount = 0, dynamicCrtCount = 0;
     bool anyPackage = false;
     bool allReleaseOk = true;
     bool anyDebugFail = false;
@@ -239,6 +240,10 @@ PrecheckSummaryBoard PrecheckSummary::BuildFromFleet(const FleetSessionReport& f
         for (const auto& d : model.dllReports) {
             if (d.peReport.overallPass) ++dllPePass;
             missingDeps += d.peReport.missingDependencyCount;
+            if (!d.peReport.isDebugCrt && d.peReport.isArchMatch) {
+                if (d.peReport.isStaticCrt) ++staticCrtCount;
+                else ++dynamicCrtCount;
+            }
         }
     }
 
@@ -351,9 +356,18 @@ PrecheckSummaryBoard PrecheckSummary::BuildFromFleet(const FleetSessionReport& f
             item.reason = "尚未执行检测或未发现 DLL";
             item.consequence = "依赖与架构风险未知";
         } else if (dllPePass == dllTotal && missingDeps == 0) {
-            item.state = TestItemState::Pass;
-            item.reason = std::to_string(dllPePass) + "/" + std::to_string(dllTotal)
-                + " PE 通过，依赖完整";
+            if (staticCrtCount > 0) {
+                item.state = TestItemState::Warn;
+                item.reason = std::to_string(dllPePass) + "/" + std::to_string(dllTotal)
+                    + " PE 通过，依赖完整；检测到静态 CRT (/MT) 产物（"
+                    + std::to_string(staticCrtCount) + " 个）"
+                    + (dynamicCrtCount > 0 ? "且存在 MD/MT 混用" : "");
+                item.consequence = "与 /MD 宿主跨模块传递 std::string / c_str() 或跨堆分配释放时可能读不到路径或触发堆损坏";
+            } else {
+                item.state = TestItemState::Pass;
+                item.reason = std::to_string(dllPePass) + "/" + std::to_string(dllTotal)
+                    + " PE 通过，依赖完整";
+            }
         } else if (dllPePass == dllTotal) {
             item.state = TestItemState::Warn;
             item.reason = "PE 通过，但仍有缺失依赖 " + std::to_string(missingDeps) + " 项";
@@ -427,6 +441,10 @@ PrecheckSummaryBoard PrecheckSummary::BuildFromFleet(const FleetSessionReport& f
             item.state = TestItemState::Skipped;
             item.reason = "未编译型号或未执行压测";
             item.consequence = "实时性是否满足帧预算未知";
+        } else if (fleet.perfReport.realtimeVerdict == "CANCELLED") {
+            item.state = TestItemState::Skipped;
+            item.reason = "压测已取消";
+            item.consequence = "实时性是否满足帧预算未知，建议重跑";
         } else if (fleet.perfReport.realtimeVerdict == "PASS") {
             item.state = TestItemState::Pass;
             item.reason = "实时性 PASS；Avg "
@@ -458,9 +476,24 @@ PrecheckSummaryBoard PrecheckSummary::BuildFromFleet(const FleetSessionReport& f
         TestItemResult item;
         item.id = "memory";
         item.name = "内存泄漏监测";
-        if (fleet.perfReport.realtimeVerdict.empty()) {
+        if (fleet.perfReport.realtimeVerdict.empty() || fleet.perfReport.realtimeVerdict == "CANCELLED") {
             item.state = TestItemState::Skipped;
-            item.reason = "未编译型号或未执行监测";
+            item.reason = fleet.perfReport.realtimeVerdict == "CANCELLED"
+                ? "压测已取消，未完成内存监测"
+                : "未编译型号或未执行监测";
+            item.consequence = "长时间运行内存增长风险未知";
+        } else if (fleet.perfReport.abortedDueToMemory) {
+            item.state = TestItemState::Fail;
+            item.reason = "内存增长超过上限并触发保护性中止（增量 "
+                + std::to_string(fleet.perfReport.memoryDeltaMB)
+                + " MB，折算 " + std::to_string(fleet.perfReport.memoryLeakRateMBPer10k)
+                + " MB / 10k 次调用）";
+            item.consequence = "存在严重内存泄漏，长时间仿真必然导致 OOM 崩溃";
+        } else if (fleet.perfReport.completedSteps == 0) {
+            item.state = fleet.perfReport.encounteredException ? TestItemState::Fail : TestItemState::Skipped;
+            item.reason = fleet.perfReport.encounteredException
+                ? "压测首步即异常中止，无法完成内存监测"
+                : "未完成任何有效采样，无法评估内存增长";
             item.consequence = "长时间运行内存增长风险未知";
         } else if (fleet.perfReport.memoryLeakRateMBPer10k < 5.0) {
             item.state = TestItemState::Pass;

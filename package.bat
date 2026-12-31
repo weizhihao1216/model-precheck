@@ -51,6 +51,7 @@ set "VSWHERE_DIR=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer"
 set "VS_GENERATOR="
 set "VS_PATH="
 set "CMAKE_EXE=cmake.exe"
+set "CTEST_EXE=ctest.exe"
 
 if not exist "%VSWHERE_DIR%\vswhere.exe" goto :after_vswhere
 
@@ -73,6 +74,7 @@ if exist "%VS_PATH%\MSBuild\Microsoft\VC\v170\Platforms\x64\PlatformToolsets\v14
     set "VS_GENERATOR=Visual Studio 18 2026"
     if exist "%VS_PATH%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" (
         set "CMAKE_EXE=%VS_PATH%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
+        set "CTEST_EXE=%VS_PATH%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\ctest.exe"
     )
 ) else (
     set "VS_PATH="
@@ -92,18 +94,18 @@ echo Generator     : %VS_GENERATOR% (-A x64 -T v143)
 echo CMake         : %CMAKE_EXE%
 echo.
 
-REM 4. Clean and prepare dist directory
-if exist "%DIST_ROOT%" (
-    echo [0/6] Cleaning previous dist directory...
-    rmdir /S /Q "%DIST_ROOT%"
-)
-mkdir "%DIST_ROOT%"
+REM 4. Prepare dist directory without wiping unrelated files (e.g. Excel specs)
+if not exist "%DIST_ROOT%" mkdir "%DIST_ROOT%"
 
 set "PKG_DIR=%DIST_ROOT%\%PACKAGE_NAME%"
 set "PKG_ZIP=%DIST_ROOT%\%PACKAGE_NAME%.zip"
 set "BUILD_DIR=%PROJECT_DIR%build_pkg"
 
-if exist "%PKG_DIR%" rmdir /S /Q "%PKG_DIR%"
+if exist "%PKG_DIR%" (
+    echo [0/6] Cleaning previous package directory...
+    rmdir /S /Q "%PKG_DIR%"
+)
+if exist "%PKG_ZIP%" del /F /Q "%PKG_ZIP%"
 mkdir "%PKG_DIR%"
 
 REM Clear stale build cache if generator or toolset changed (e.g. old VS 2017 cache)
@@ -117,7 +119,7 @@ if exist "%BUILD_DIR%\CMakeCache.txt" (
     )
 )
 
-echo [1/6] Configuring CMake (MSVC v143 x64 / Qt 5.14.2)...
+echo [1/7] Configuring CMake (MSVC v143 x64 / Qt 5.14.2)...
 set "QTDIR=%QT_DIR%"
 set "PATH=%QT_DIR%\bin;%PATH%"
 
@@ -127,14 +129,26 @@ if %ERRORLEVEL% neq 0 (
     exit /b 1
 )
 
-echo [2/6] Building Release target and installing...
+echo [2/7] Building Release target and installing...
 "%CMAKE_EXE%" --build "%BUILD_DIR%" --config Release --target install
 if %ERRORLEVEL% neq 0 (
     echo [ERROR] Build failed
     exit /b 1
 )
 
-echo [3/6] Deploying runtime dependencies (optimized, excluding debug/translations/opengl-sw)...
+echo [3/7] Running automated CTest quality gate...
+"%CMAKE_EXE%" --build "%BUILD_DIR%" --config Release --target CoreUnitTests StaticPrecheckSmoke SampleModelsMatrix -- /m
+if %ERRORLEVEL% neq 0 (
+    echo [ERROR] Test targets build failed! Aborting package creation.
+    exit /b 1
+)
+"%CTEST_EXE%" --test-dir "%BUILD_DIR%" -C Release --output-on-failure
+if %ERRORLEVEL% neq 0 (
+    echo [ERROR] Automated tests failed! Aborting package creation.
+    exit /b 1
+)
+
+echo [4/7] Deploying runtime dependencies (optimized, excluding debug/translations/opengl-sw)...
 "%QT_DIR%\bin\windeployqt.exe" --release --no-translations --no-opengl-sw --no-virtualkeyboard --qmldir "%PROJECT_DIR%src\qml" "%PKG_DIR%\model-precheck.exe"
 if %ERRORLEVEL% neq 0 (
     echo [ERROR] windeployqt failed
@@ -142,7 +156,7 @@ if %ERRORLEVEL% neq 0 (
 )
 
 REM Strip development/unused tooling and redundant styles
-echo [3.1/6] Cleaning development tooling and unused styles...
+echo [4.1/7] Cleaning development tooling and unused styles...
 if exist "%PKG_DIR%\qmltooling" rmdir /S /Q "%PKG_DIR%\qmltooling"
 if exist "%PKG_DIR%\bearer" rmdir /S /Q "%PKG_DIR%\bearer"
 if exist "%PKG_DIR%\QtQuick\Controls.2\Imagine" rmdir /S /Q "%PKG_DIR%\QtQuick\Controls.2\Imagine"
@@ -152,7 +166,7 @@ for %%F in (qicns.dll qtga.dll qwbmp.dll qtiff.dll qwebp.dll) do (
     if exist "%PKG_DIR%\imageformats\%%F" del /F /Q "%PKG_DIR%\imageformats\%%F"
 )
 
-echo [4/6] Copying prerequisites and sample models...
+echo [5/7] Copying prerequisites and sample models...
 set "PREREQ_SRC=%PROJECT_DIR%deploy\prerequisites"
 set "PREREQ_DST=%PKG_DIR%\prerequisites"
 if not exist "%PREREQ_DST%" mkdir "%PREREQ_DST%"
@@ -165,7 +179,7 @@ if exist "%PREREQ_SRC%\vs_BuildTools.exe" copy /Y "%PREREQ_SRC%\vs_BuildTools.ex
 
 xcopy /E /I /Y /Q "%PROJECT_DIR%sample_models" "%PKG_DIR%\sample_models" >nul
 
-echo [5/6] Verifying runtime startup smoke test...
+echo [6/7] Verifying runtime startup smoke test...
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$psi = New-Object System.Diagnostics.ProcessStartInfo; $psi.FileName = '%PKG_DIR%\model-precheck.exe'; $psi.WorkingDirectory = '%PKG_DIR%'; $psi.UseShellExecute = $false; $p = [System.Diagnostics.Process]::Start($psi); $exited = $p.WaitForExit(2000); if ($exited) { Write-Host '[ERROR] model-precheck.exe crashed or exited prematurely with code:' $p.ExitCode; exit 1 } else { $p.Kill(); Write-Host '[OK] runtime verification passed.'; exit 0 }"
 if %ERRORLEVEL% neq 0 (
     echo [ERROR] Smoke test failed for package! Aborting package creation.
@@ -176,7 +190,7 @@ REM Clean smoke test temporary directory/files before archiving
 if exist "%PKG_DIR%\session" rmdir /S /Q "%PKG_DIR%\session"
 for /R "%PKG_DIR%\sample_models" %%F in (*__run*.dll) do if exist "%%F" del /F /Q "%%F"
 
-echo [6/6] Creating ZIP archive (%PACKAGE_NAME%.zip)...
+echo [7/7] Creating ZIP archive (%PACKAGE_NAME%.zip)...
 if exist "%PKG_ZIP%" del /F /Q "%PKG_ZIP%"
 powershell -NoProfile -Command "Compress-Archive -Path '%PKG_DIR%' -DestinationPath '%PKG_ZIP%' -Force"
 if %ERRORLEVEL% neq 0 (

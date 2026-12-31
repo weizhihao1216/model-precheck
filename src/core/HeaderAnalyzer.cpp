@@ -67,10 +67,12 @@ static std::string FindPreferredSymbol(const std::vector<std::string>& funcs, co
     return candidates.empty() ? std::string() : candidates.front();
 }
 
-ModelApiStyle HeaderAnalyzer::DetectApiStyle(const std::string& headerContent,
+static ModelApiStyle DetectApiStyleFromDecls(const std::vector<HeaderFunctionDecl>& decls,
                                              InterfaceMapping* outMapping,
                                              std::string* outDescription) {
-    std::vector<std::string> funcs = ExtractDeclaredFunctions(headerContent);
+    std::vector<std::string> funcs;
+    funcs.reserve(decls.size());
+    for (const auto& d : decls) funcs.push_back(d.name);
 
     std::string createName = FindPreferredSymbol(funcs, { "Model_Create", "CreateModel", "CreateInstance", "Weapon_Create" });
     std::string initName = FindPreferredSymbol(funcs, { "Model_Init", "InitModel", "Weapon_Init", "Initialize" });
@@ -103,7 +105,6 @@ ModelApiStyle HeaderAnalyzer::DetectApiStyle(const std::string& headerContent,
         return false;
     };
 
-    const auto decls = ExtractFunctionDeclarations(headerContent);
     bool handleInit = false;
     bool handleStep = false;
     bool singletonInit = false;
@@ -170,6 +171,13 @@ ModelApiStyle HeaderAnalyzer::DetectApiStyle(const std::string& headerContent,
     if (outMapping) *outMapping = mapping;
     if (outDescription) *outDescription = desc;
     return style;
+}
+
+ModelApiStyle HeaderAnalyzer::DetectApiStyle(const std::string& headerContent,
+                                             InterfaceMapping* outMapping,
+                                             std::string* outDescription) {
+    const auto decls = ExtractFunctionDeclarations(headerContent);
+    return DetectApiStyleFromDecls(decls, outMapping, outDescription);
 }
 
 static std::string TrimCopy(const std::string& s) {
@@ -550,7 +558,7 @@ HeaderAnalysisReport HeaderAnalyzer::AnalyzeHeader(const std::string& headerPath
             + ", 阶段:" + InterfaceMapping::PhaseName(d.suggestedPhase) + "]");
     }
 
-    report.detectedApiStyle = DetectApiStyle(content, &report.suggestedMapping, &report.apiStyleDescription);
+    report.detectedApiStyle = DetectApiStyleFromDecls(report.functionDecls, &report.suggestedMapping, &report.apiStyleDescription);
     report.logMessages.push_back("INFO: 接口风格判定: " + report.apiStyleDescription);
     report.logMessages.push_back("INFO: 建议调用序列共 " + std::to_string(report.suggestedMapping.entries.size()) + " 步:");
     for (size_t i = 0; i < report.suggestedMapping.entries.size(); ++i) {
@@ -673,46 +681,6 @@ size_t MatchingBrace(const std::string& text, size_t opening) {
 
 bool IsIdentChar(char ch);
 
-std::string NamespaceAt(const std::string& text, size_t position) {
-    struct Scope { std::string name; };
-    std::vector<Scope> scopes;
-    size_t cursor = 0;
-    while (cursor < position) {
-        const bool boundaryBefore = cursor == 0
-            || !IsIdentChar(text[cursor - 1]);
-        if (boundaryBefore && text.compare(cursor, 9, "namespace") == 0
-            && cursor + 9 < position
-            && std::isspace(static_cast<unsigned char>(text[cursor + 9]))) {
-            size_t current = cursor + 9;
-            while (current < position
-                && std::isspace(static_cast<unsigned char>(text[current]))) ++current;
-            size_t nameBegin = current;
-            while (current < position
-                && (IsIdentChar(text[current]) || text[current] == ':')) ++current;
-            const std::string name = text.substr(nameBegin, current - nameBegin);
-            while (current < position
-                && std::isspace(static_cast<unsigned char>(text[current]))) ++current;
-            if (!name.empty() && current < position && text[current] == '{') {
-                scopes.push_back({ name });
-                cursor = current + 1;
-                continue;
-            }
-        }
-        const char ch = text[cursor];
-        if (ch == '{') scopes.push_back({ std::string() });
-        else if (ch == '}' && !scopes.empty()) scopes.pop_back();
-        ++cursor;
-    }
-    std::string result;
-    for (const auto& scope : scopes) {
-        if (!scope.name.empty()) {
-            if (!result.empty()) result += "::";
-            result += scope.name;
-        }
-    }
-    return result;
-}
-
 std::string NormalizeTokens(const std::string& text) {
     std::string result;
     for (char ch : text) {
@@ -742,11 +710,49 @@ size_t SkipSpaces(const std::string& text, size_t i) {
     return i;
 }
 
-// Scan type definitions without std::regex (MSVC regex can stack-overflow on large headers).
+std::string JoinNamespaceStack(const std::vector<std::string>& nsStack) {
+    std::string result;
+    for (const auto& ns : nsStack) {
+        if (!ns.empty()) {
+            if (!result.empty()) result += "::";
+            result += ns;
+        }
+    }
+    return result;
+}
+
+// Single-pass O(N) type definition scan with maintained namespace stack.
+// Avoids std::regex (MSVC regex can stack-overflow on large headers).
 void CollectTypeDefs(const std::string& code, const std::string& path,
                      std::vector<ParsedHeaderType>& allTypes,
                      HeaderConflictReport& report) {
+    std::vector<std::string> nsStack;
     for (size_t i = 0; i < code.size(); ) {
+        if (WordAt(code, i, "namespace")) {
+            size_t p = SkipSpaces(code, i + 9);
+            size_t nameBegin = p;
+            while (p < code.size() && (IsIdentChar(code[p]) || code[p] == ':')) ++p;
+            const std::string nsName = code.substr(nameBegin, p - nameBegin);
+            p = SkipSpaces(code, p);
+            if (!nsName.empty() && p < code.size() && code[p] == '{') {
+                nsStack.push_back(nsName);
+                i = p + 1;
+                continue;
+            }
+            i += 9;
+            continue;
+        }
+        if (code[i] == '{') {
+            nsStack.push_back(std::string());
+            ++i;
+            continue;
+        }
+        if (code[i] == '}') {
+            if (!nsStack.empty()) nsStack.pop_back();
+            ++i;
+            continue;
+        }
+
         std::string kind;
         size_t afterKind = i;
         if (WordAt(code, i, "struct")) { kind = "struct"; afterKind = i + 6; }
@@ -850,7 +856,7 @@ void CollectTypeDefs(const std::string& code, const std::string& path,
             if (name.empty()) { ++i; continue; }
         }
 
-        const std::string nameSpace = NamespaceAt(code, i);
+        const std::string nameSpace = JoinNamespaceStack(nsStack);
         ParsedHeaderType type;
         type.kind = kind;
         type.name = name;
@@ -960,13 +966,66 @@ void CollectNonInlineFunctionBodies(const std::string& code, const std::string& 
             if (fn < n && code[fn] == '#') { ++i; continue; }
         }
 
-        // Skip constructor initializer lists like `C() : Base(x) {}`
+        // Skip constructor initializer lists like `C() : a(1), b(2) {}`
         {
             size_t prev = nameBegin;
             while (prev > 0 && std::isspace(static_cast<unsigned char>(code[prev - 1]))) --prev;
             if (prev > 0 && code[prev - 1] == ':') {
                 // Distinguish scope resolution `::` from single `:`
                 if (prev < 2 || code[prev - 2] != ':') {
+                    ++i;
+                    continue;
+                }
+            }
+            // Walk backward across comma-separated member initializers `ident(...)` / `ident{...}`
+            if (prev > 0 && code[prev - 1] == ',') {
+                size_t back = prev - 1;
+                bool inCtorInitList = false;
+                for (int initItems = 0; initItems < 128 && back > 0; ++initItems) {
+                    while (back > 0 && std::isspace(static_cast<unsigned char>(code[back - 1]))) --back;
+                    if (back == 0) break;
+                    // Expect closing ')' or '}' of prior initializer argument
+                    char closeCh = code[back - 1];
+                    if (closeCh != ')' && closeCh != '}') break;
+                    char openCh = (closeCh == ')') ? '(' : '{';
+                    int d = 1;
+                    --back;
+                    while (back > 0 && d > 0) {
+                        char ch = code[back - 1];
+                        if (ch == closeCh) ++d;
+                        else if (ch == openCh) --d;
+                        --back;
+                    }
+                    if (d != 0) break;
+                    // Skip member/base name (possibly template/qualified)
+                    while (back > 0 && std::isspace(static_cast<unsigned char>(code[back - 1]))) --back;
+                    int ang = 0;
+                    size_t idStart = back;
+                    while (back > 0) {
+                        char ch = code[back - 1];
+                        if (ch == '>') { ++ang; --back; }
+                        else if (ch == '<' && ang > 0) { --ang; --back; }
+                        else if (ang > 0 || IsIdentChar(ch) || ch == ':') {
+                            if (ang == 0 && ch == ':' && (back < 2 || code[back - 2] != ':')) break;
+                            --back;
+                        } else break;
+                    }
+                    if (back == idStart) break;
+                    while (back > 0 && std::isspace(static_cast<unsigned char>(code[back - 1]))) --back;
+                    if (back > 0 && code[back - 1] == ',') {
+                        --back;
+                        continue;
+                    }
+                    if (back > 0 && code[back - 1] == ':' && (back < 2 || code[back - 2] != ':')) {
+                        size_t beforeColon = back - 1;
+                        while (beforeColon > 0 && std::isspace(static_cast<unsigned char>(code[beforeColon - 1]))) --beforeColon;
+                        if (beforeColon > 0 && code[beforeColon - 1] == ')') {
+                            inCtorInitList = true;
+                        }
+                    }
+                    break;
+                }
+                if (inCtorInitList) {
                     ++i;
                     continue;
                 }

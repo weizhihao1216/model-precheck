@@ -72,8 +72,10 @@ void PerfProfilerWorker::process() {
     emit logMessage(QString::fromUtf8("INFO: 单型号压测最长约 %1 秒，超时将提前结束")
         .arg(kMaxWallClockSec, 0, 'f', 0));
 
+    bool cancelled = false;
     for (int i = 0; i < report.totalSteps; ++i) {
         if (m_cancelFlag && m_cancelFlag->load()) {
+            cancelled = true;
             emit logMessage(QString::fromUtf8("WARN: 收到取消请求，提前结束压测（已完成 %1/%2 次）")
                 .arg(report.completedSteps)
                 .arg(report.totalSteps));
@@ -170,6 +172,8 @@ void PerfProfilerWorker::process() {
 
     if (report.encounteredException) {
         report.realtimeVerdict = "FAIL";
+    } else if (report.completedSteps == 0) {
+        report.realtimeVerdict = cancelled ? "CANCELLED" : "FAIL";
     } else if (report.avgTimeMs > report.frameBudgetMs) {
         report.realtimeVerdict = "FAIL";
     } else if (report.maxTimeMs > report.frameBudgetMs) {

@@ -12,13 +12,13 @@
 #include "PackageScanner.h"
 #include "SingleThreadMultiObjectTester.h"
 #include "FleetSingleThreadMultiObjectTester.h"
-#include "InterfaceMappingProfile.h"
+
 
 struct ModelMultiObjectReport {
     std::string modelName;
     bool configured = false;
     bool harnessCompiled = false;
-    InterfaceMappingProfile mappingProfile;
+
     MultiObjectTestReport report;
 };
 

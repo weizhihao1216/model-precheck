@@ -8,11 +8,19 @@
     <file>qml/AppTextField.qml</file>
     <file>qml/AppToleranceField.qml</file>
     <file>qml/BusyOverlay.qml</file>
+    <file>qml/ConfigurationPopup.qml</file>
+    <file>qml/LogPopup.qml</file>
     <file>qml/Main.qml</file>
+    <file>qml/MultiObjectPopup.qml</file>
     <file>qml/NumberFormat.js</file>
     <file>qml/ObjectResultPanel.qml</file>
     <file>qml/PopupCloseButton.qml</file>
     <file>qml/PopupHeader.qml</file>
+    <file>qml/ReportCenterPopup.qml</file>
+    <file>qml/ResultsPopup.qml</file>
+    <file>qml/SessionRestorePopup.qml</file>
+    <file>qml/SettingsPopup.qml</file>
+    <file>qml/SpecialtyPopup.qml</file>
     <file>qml/TrajectoryTable.qml</file>
 </qresource>
 </RCC>

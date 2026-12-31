@@ -1,5 +1,6 @@
 #include "SehHelper.h"
 #include <atomic>
+#include <mutex>
 #include <sstream>
 #include <malloc.h>
 
@@ -273,10 +274,60 @@ std::wstring Utf8ToWidePath(const std::string& utf8) {
     return wide;
 }
 
+static std::string WideToUtf8Path(const std::wstring& wide) {
+    if (wide.empty()) return std::string();
+    const int n = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return std::string();
+    std::string utf8(static_cast<size_t>(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), -1, &utf8[0], n, nullptr, nullptr);
+    return utf8;
+}
+
+std::string NormalizeWinPath(const std::string& utf8) {
+    if (utf8.empty()) return std::string();
+    std::string s = utf8;
+    for (char& ch : s) {
+        if (ch == '/') ch = '\\';
+    }
+    std::string collapsed;
+    collapsed.reserve(s.size());
+    const bool isUnc = (s.size() >= 2 && s[0] == '\\' && s[1] == '\\');
+    size_t i = 0;
+    if (isUnc) {
+        collapsed.append("\\\\");
+        while (i < s.size() && s[i] == '\\') ++i;
+    }
+    bool prevSlash = false;
+    for (; i < s.size(); ++i) {
+        if (s[i] == '\\') {
+            if (!prevSlash) {
+                collapsed.push_back('\\');
+                prevSlash = true;
+            }
+        } else {
+            collapsed.push_back(s[i]);
+            prevSlash = false;
+        }
+    }
+    std::wstring w = Utf8ToWidePath(collapsed);
+    if (w.empty()) return collapsed;
+    const DWORD needed = GetFullPathNameW(w.c_str(), 0, nullptr, nullptr);
+    if (needed > 1) {
+        std::wstring full(needed, L'\0');
+        const DWORD written = GetFullPathNameW(w.c_str(), needed, &full[0], nullptr);
+        if (written > 0 && written < needed) {
+            full.resize(written);
+            return WideToUtf8Path(full);
+        }
+    }
+    return collapsed;
+}
+
 namespace {
 
 std::atomic<bool> g_loadedPrivateModule(false);
 std::atomic<unsigned> g_privateCopySeq(0);
+std::mutex g_dllLoadMutex;
 
 std::string DirectoryOfPath(const std::string& path) {
     const size_t slash = path.find_last_of("\\/");
@@ -296,12 +347,22 @@ std::string FileStemOfPath(const std::string& path) {
 }
 
 /** 独立函数里用 SEH 兜住加载异常（带 C++ 对象的函数不能直接写 __try）。 */
-HMODULE LoadLibraryGuarded(const wchar_t* path, DWORD* outSehCode) {
+HMODULE LoadLibraryGuarded(const wchar_t* path, DWORD* outSehCode, DWORD* outLastError) {
     HMODULE module = nullptr;
     if (outSehCode) *outSehCode = 0;
+    if (outLastError) *outLastError = 0;
     __try {
+        SetLastError(0);
         module = LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-        if (!module) module = LoadLibraryW(path);
+        if (!module) {
+            const DWORD errEx = GetLastError();
+            SetLastError(0);
+            module = LoadLibraryW(path);
+            if (!module && outLastError) {
+                const DWORD errFallback = GetLastError();
+                *outLastError = (errEx != 0) ? errEx : errFallback;
+            }
+        }
     } __except (FilterSehException(GetExceptionCode())) {
         DWORD code = GetExceptionCode();
         CheckAndResetStackOverflow(code);
@@ -336,22 +397,29 @@ static void RecursiveCleanRunDlls(const std::wstring& dir) {
 } // namespace
 
 HMODULE LoadPrivateModuleCopy(const std::string& sourcePath, const std::string& copyDir,
-                              std::string* outCopyPath, std::string* error) {
+                              std::string* outCopyPath, std::string* error,
+                              const std::vector<std::string>& extraSearchDirs) {
     if (sourcePath.empty()) {
         if (error) *error = "源 DLL 路径为空";
         return nullptr;
     }
-    const std::string dir = copyDir.empty() ? DirectoryOfPath(sourcePath) : copyDir;
-    const std::string stem = FileStemOfPath(sourcePath);
+    const std::string normSource = NormalizeWinPath(sourcePath);
+    std::string dir = copyDir.empty() ? DirectoryOfPath(normSource) : NormalizeWinPath(copyDir);
+    while (dir.size() > 3 && dir.back() == '\\') {
+        dir.pop_back();
+    }
+    const std::string stem = FileStemOfPath(normSource);
     if (dir.empty() || stem.empty()) {
         if (error) *error = "无法解析 DLL 路径：" + sourcePath;
         return nullptr;
     }
 
-    const std::string copyPath = dir + "\\" + stem + "__run"
+    std::string copyPath = dir;
+    if (!copyPath.empty() && copyPath.back() != '\\') copyPath.push_back('\\');
+    copyPath += stem + "__run"
         + std::to_string(GetCurrentProcessId()) + "_"
         + std::to_string(++g_privateCopySeq) + ".dll";
-    const std::wstring wSource = Utf8ToWidePath(sourcePath);
+    const std::wstring wSource = Utf8ToWidePath(normSource);
     const std::wstring wCopy = Utf8ToWidePath(copyPath);
     if (wSource.empty() || wCopy.empty() || !CopyFileW(wSource.c_str(), wCopy.c_str(), FALSE)) {
         if (error) *error = "复制被测模块失败, GetLastError=" + std::to_string(GetLastError());
@@ -359,9 +427,34 @@ HMODULE LoadPrivateModuleCopy(const std::string& sourcePath, const std::string& 
     }
 
     DWORD sehCode = 0;
-    HMODULE module = LoadLibraryGuarded(wCopy.c_str(), &sehCode);
+    DWORD loadErr = 0;
+    HMODULE module = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_dllLoadMutex);
+        std::wstring chosenSearchDir;
+        for (const auto& candidate : extraSearchDirs) {
+            if (candidate.empty()) continue;
+            const std::string normCand = NormalizeWinPath(candidate);
+            const std::wstring wCand = Utf8ToWidePath(normCand);
+            const std::wstring pattern = wCand + L"\\*.dll";
+            WIN32_FIND_DATAW fd{};
+            HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+            if (hFind != INVALID_HANDLE_VALUE) {
+                FindClose(hFind);
+                chosenSearchDir = wCand;
+                break;
+            }
+            if (chosenSearchDir.empty()) chosenSearchDir = wCand;
+        }
+        if (!chosenSearchDir.empty()) {
+            SetDllDirectoryW(chosenSearchDir.c_str());
+        }
+        module = LoadLibraryGuarded(wCopy.c_str(), &sehCode, &loadErr);
+        if (!chosenSearchDir.empty()) {
+            SetDllDirectoryW(nullptr);
+        }
+    }
     if (!module) {
-        const DWORD loadErr = GetLastError();
         // 没有加载成功，副本文件可以直接删掉，不必留到下次启动。
         DeleteFileW(wCopy.c_str());
         if (error) {

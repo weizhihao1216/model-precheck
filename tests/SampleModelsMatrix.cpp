@@ -275,10 +275,12 @@ int main(int argc, char** argv) {
     out << "==== PER PACKAGE ====" << Qt::endl;
     out << "name\tbuild\tpe\tload\tlife\tdualCreate\tnotes" << Qt::endl;
 
-    QString csvPath = QDir(QCoreApplication::applicationDirPath())
-        .filePath(QStringLiteral("sample_models_matrix.csv"));
-    // Prefer writing next to repo dist if root is under dist
-    if (root.contains(QStringLiteral("sample_models"))) {
+    QString csvPath = (argc >= 3)
+        ? QString::fromLocal8Bit(argv[2])
+        : QDir(QCoreApplication::applicationDirPath())
+              .filePath(QStringLiteral("sample_models_matrix.csv"));
+    // Prefer writing next to repo dist if root is under dist and no explicit path given
+    if (argc < 3 && root.contains(QStringLiteral("sample_models"))) {
         QDir r(root);
         r.cdUp();
         csvPath = r.filePath(QStringLiteral("sample_models_matrix.csv"));

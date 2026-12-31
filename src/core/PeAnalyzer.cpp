@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <fstream>
 #include <algorithm>
+#include <cctype>
 #include <iostream>
 #include <limits>
 #include <sstream>
@@ -205,7 +206,8 @@ PeAnalysisReport PeAnalyzer::AnalyzeDll(const std::string& dllPath,
                     }
 
                     std::string upperDllName = dllName;
-                    std::transform(upperDllName.begin(), upperDllName.end(), upperDllName.begin(), ::toupper);
+                    std::transform(upperDllName.begin(), upperDllName.end(), upperDllName.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
                     if (upperDllName.find("VCRUNTIME") != std::string::npos ||
                         upperDllName.find("MSVCP") != std::string::npos ||
                         upperDllName.find("MSVCR") != std::string::npos ||
@@ -227,6 +229,8 @@ PeAnalysisReport PeAnalyzer::AnalyzeDll(const std::string& dllPath,
         }
     }
 
+    report.isDebugCrt = looksDebugCrt;
+    report.isStaticCrt = !hasCrtDll;
     if (hasCrtDll) {
         report.crtLinkage = looksDebugCrt
             ? ("Dynamic Debug CRT (/MDd) [" + detectedCrt + "]")
@@ -248,8 +252,10 @@ PeAnalysisReport PeAnalyzer::AnalyzeDll(const std::string& dllPath,
             PIMAGE_EXPORT_DIRECTORY pExportDir = reinterpret_cast<PIMAGE_EXPORT_DIRECTORY>(pBase + exportOffset);
             DWORD namesOffset = RvaToFileOffset(pExportDir->AddressOfNames, pSectionHeader, numberOfSections);
             DWORD ordinalsOffset = RvaToFileOffset(pExportDir->AddressOfNameOrdinals, pSectionHeader, numberOfSections);
+            DWORD functionsOffset = RvaToFileOffset(pExportDir->AddressOfFunctions, pSectionHeader, numberOfSections);
 
             const DWORD nameCount = pExportDir->NumberOfNames;
+            const DWORD funcCount = pExportDir->NumberOfFunctions;
             // Guard against corrupt PE claiming huge NumberOfNames.
             constexpr DWORD kMaxExportNames = 100000;
             if (namesOffset != 0 && ordinalsOffset != 0 && nameCount > 0 && nameCount <= kMaxExportNames
@@ -257,6 +263,11 @@ PeAnalysisReport PeAnalyzer::AnalyzeDll(const std::string& dllPath,
                 && ordinalsOffset + nameCount * sizeof(WORD) <= static_cast<size_t>(fileSize)) {
                 DWORD* pNames = reinterpret_cast<DWORD*>(pBase + namesOffset);
                 WORD* pOrdinals = reinterpret_cast<WORD*>(pBase + ordinalsOffset);
+                DWORD* pFunctions = (functionsOffset != 0
+                                     && funcCount > 0 && funcCount <= kMaxExportNames
+                                     && functionsOffset + static_cast<size_t>(funcCount) * sizeof(DWORD) <= fileSize)
+                    ? reinterpret_cast<DWORD*>(pBase + functionsOffset)
+                    : nullptr;
 
                 for (DWORD i = 0; i < nameCount; ++i) {
                     DWORD nameStrOffset = RvaToFileOffset(pNames[i], pSectionHeader, numberOfSections);
@@ -266,7 +277,7 @@ PeAnalysisReport PeAnalyzer::AnalyzeDll(const std::string& dllPath,
                     ExportedSymbolInfo symInfo;
                     symInfo.name = expName;
                     symInfo.ordinal = pExportDir->Base + pOrdinals[i];
-                    symInfo.rva = 0;
+                    symInfo.rva = (pFunctions && pOrdinals[i] < funcCount) ? pFunctions[pOrdinals[i]] : 0;
                     symInfo.isRequiredInterface = false;
 
                     for (const auto& req : requiredExports) {
@@ -300,10 +311,22 @@ PeAnalysisReport PeAnalyzer::AnalyzeDll(const std::string& dllPath,
     return report;
 }
 
+bool PeAnalyzer::IsApiSetDll(const std::string& dllName) {
+    std::string lower = dllName;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return lower.compare(0, 11, "api-ms-win-") == 0
+        || lower.compare(0, 11, "ext-ms-win-") == 0;
+}
+
 bool PeAnalyzer::ResolveDllLocation(const std::string& dllName,
                                    const std::string& targetDllDir,
                                    const std::vector<std::string>& extraSearchPaths,
                                    std::string& outPath) {
+    if (IsApiSetDll(dllName)) {
+        outPath = "Windows ApiSet (Virtual)";
+        return true;
+    }
     const std::wstring wDllName = Utf8ToWidePath(dllName);
     // 1. Check target DLL directory
     if (!targetDllDir.empty()) {

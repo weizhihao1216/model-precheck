@@ -10,6 +10,7 @@ struct TrajectoryVerificationReport {
     int nanOrInfCount = 0;
     int positionJumpCount = 0;
     int outOfBoundsCount = 0;
+    int nonMonotonicTimeCount = 0;
 
     bool isDegreeUnit = true; // True if output appears to be in degrees, false if radians suspected
     std::string unitCheckLog;

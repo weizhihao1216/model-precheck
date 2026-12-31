@@ -178,6 +178,10 @@ bool DllLoader::InvokeBound(const BoundEntry& be, CallContext& ctx, std::string&
             return false;
         }
         ctx.lastIntResult = intRes;
+        if (intRes < 0) {
+            outErrorStr = be.meta.symbolName + " returned error code: " + std::to_string(intRes);
+            return false;
+        }
         return true;
     }
     case CallSignature::IntParams: {
@@ -186,6 +190,10 @@ bool DllLoader::InvokeBound(const BoundEntry& be, CallContext& ctx, std::string&
             return false;
         }
         ctx.lastIntResult = intRes;
+        if (intRes != 0) {
+            outErrorStr = be.meta.symbolName + " returned error code: " + std::to_string(intRes);
+            return false;
+        }
         return true;
     }
     case CallSignature::IntOutput: {
@@ -196,6 +204,10 @@ bool DllLoader::InvokeBound(const BoundEntry& be, CallContext& ctx, std::string&
         }
         ctx.lastOutput = out;
         ctx.lastIntResult = intRes;
+        if (intRes < 0) {
+            outErrorStr = be.meta.symbolName + " returned error code: " + std::to_string(intRes);
+            return false;
+        }
         return true;
     }
     case CallSignature::CreateHandle: {
@@ -225,6 +237,10 @@ bool DllLoader::InvokeBound(const BoundEntry& be, CallContext& ctx, std::string&
             return false;
         }
         ctx.lastIntResult = intRes;
+        if (intRes != 0) {
+            outErrorStr = be.meta.symbolName + " returned error code: " + std::to_string(intRes);
+            return false;
+        }
         return true;
     }
     case CallSignature::IntHandleOutput: {
@@ -240,6 +256,10 @@ bool DllLoader::InvokeBound(const BoundEntry& be, CallContext& ctx, std::string&
         }
         ctx.lastOutput = out;
         ctx.lastIntResult = intRes;
+        if (intRes < 0) {
+            outErrorStr = be.meta.symbolName + " returned error code: " + std::to_string(intRes);
+            return false;
+        }
         return true;
     }
     case CallSignature::VoidHandle: {

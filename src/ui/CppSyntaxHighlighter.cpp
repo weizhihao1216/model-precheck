@@ -90,9 +90,9 @@ CppSyntaxHighlighter::CppSyntaxHighlighter(QTextDocument* parent)
     });
     // 5. domain API symbols
     m_rules.push_back({ MakeWordListRegex(domainWords), domain, 0 });
-    // 6. numbers (including integer/float suffixes)
+    // 6. numbers (including C++14 digit separators and integer/float suffixes)
     m_rules.push_back({
-        QRegularExpression(QStringLiteral("\\b(?:0[xX][0-9A-Fa-f]+[uUlL]*|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?[uUlLfF]*)\\b")),
+        QRegularExpression(QStringLiteral("\\b(?:0[xX][0-9A-Fa-f](?:'?[0-9A-Fa-f])*[uUlL]*|\\d(?:'?\\d)*(?:\\.\\d(?:'?\\d)*)?(?:[eE][+-]?\\d(?:'?\\d)*)?[uUlLfF]*)\\b")),
         number, 0
     });
     // 7. preprocessor directives
@@ -146,6 +146,22 @@ void CppSyntaxHighlighter::highlightBlock(const QString& text) {
             blockStart = i;
             i += 2;
             continue;
+        }
+        if (ch == QLatin1Char('\'') && i > 0 && i + 1 < n) {
+            auto isHexDigit = [](QChar c) {
+                const ushort u = c.unicode();
+                return (u >= '0' && u <= '9') || (u >= 'a' && u <= 'f') || (u >= 'A' && u <= 'F');
+            };
+            if (isHexDigit(text[i - 1]) && isHexDigit(text[i + 1])) {
+                int s = i - 1;
+                while (s > 0 && (text[s - 1].isLetterOrNumber() || text[s - 1] == QLatin1Char('\'') || text[s - 1] == QLatin1Char('_'))) {
+                    --s;
+                }
+                if (text[s].isDigit()) {
+                    ++i;
+                    continue;
+                }
+            }
         }
         if (ch == QLatin1Char('"') || ch == QLatin1Char('\'')) {
             const int strStart = i;

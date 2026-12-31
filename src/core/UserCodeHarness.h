@@ -5,6 +5,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -64,7 +66,8 @@ public:
     ~UserCodeHarness();
 
     // Generate RandomBag + wrapper source, compile to DLL via MSVC cl.exe
-    CompileResult Compile(const UserHarnessConfig& config);
+    CompileResult Compile(const UserHarnessConfig& config,
+                          std::shared_ptr<std::atomic<bool>> cancelFlag = nullptr);
 
     bool IsLoaded() const { return m_hModule != NULL; }
     std::string DllPath() const { return m_dllPath; }
@@ -82,6 +85,14 @@ public:
 
     // Sample random values according to enabled var defs (thread-safe if each call has own rng seed)
     RandomValueBlob Sample(uint32_t seed) const;
+
+    static RandomValueBlob SampleVars(const std::vector<RandomVarDef>& enabledVars,
+                                      uint32_t seed, int objectCount = 1);
+    static bool IsValidRandomVarName(const std::string& name, std::string* outReason = nullptr);
+    static void CopyReleaseDependencyDlls(const std::vector<std::string>& searchDirs,
+                                          const std::string& destDir,
+                                          const std::string& harnessDllPath,
+                                          std::string& log);
 
     // Execute user main once. Returns false on SEH / loader failure.
     // outUserReturn: return value from UserMain; outSeh: true if hardware exception
@@ -109,7 +120,8 @@ public:
 
 private:
     std::string GenerateSource(const UserHarnessConfig& config, const std::vector<RandomVarDef>& enabled) const;
-    bool InvokeCl(const UserHarnessConfig& config, const std::string& srcPath, const std::string& outDll, std::string& log) const;
+    bool InvokeCl(const UserHarnessConfig& config, const std::string& srcPath, const std::string& outDll,
+                  std::string& log, std::shared_ptr<std::atomic<bool>> cancelFlag = nullptr) const;
 
     void ApplyDllSearchPaths() const;
 

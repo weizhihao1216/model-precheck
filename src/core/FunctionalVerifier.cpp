@@ -31,6 +31,7 @@ TrajectoryVerificationReport FunctionalVerifier::VerifyTrajectory(const std::vec
     double minPitch = 0.0, maxPitch = 0.0;
     double minRoll = 0.0, maxRoll = 0.0;
     double minYaw = 0.0, maxYaw = 0.0;
+    bool hasFiniteAngle = false;
     bool hasYawWrap = false;
 
     for (size_t i = 0; i < history.size(); ++i) {
@@ -83,20 +84,21 @@ TrajectoryVerificationReport FunctionalVerifier::VerifyTrajectory(const std::vec
         const bool anglesFinite = std::isfinite(pt.pitch) && std::isfinite(pt.roll) && std::isfinite(pt.yaw);
         if (anglesFinite) {
             maxAngleAbs = (std::max)({ maxAngleAbs, std::abs(pt.pitch), std::abs(pt.roll), std::abs(pt.yaw) });
-        }
-        if (i == 0 && anglesFinite) {
-            minPitch = maxPitch = pt.pitch;
-            minRoll = maxRoll = pt.roll;
-            minYaw = maxYaw = pt.yaw;
-        } else if (anglesFinite) {
-            minPitch = (std::min)(minPitch, pt.pitch);
-            maxPitch = (std::max)(maxPitch, pt.pitch);
-            minRoll = (std::min)(minRoll, pt.roll);
-            maxRoll = (std::max)(maxRoll, pt.roll);
-            minYaw = (std::min)(minYaw, pt.yaw);
-            maxYaw = (std::max)(maxYaw, pt.yaw);
+            if (!hasFiniteAngle) {
+                minPitch = maxPitch = pt.pitch;
+                minRoll = maxRoll = pt.roll;
+                minYaw = maxYaw = pt.yaw;
+                hasFiniteAngle = true;
+            } else {
+                minPitch = (std::min)(minPitch, pt.pitch);
+                maxPitch = (std::max)(maxPitch, pt.pitch);
+                minRoll = (std::min)(minRoll, pt.roll);
+                maxRoll = (std::max)(maxRoll, pt.roll);
+                minYaw = (std::min)(minYaw, pt.yaw);
+                maxYaw = (std::max)(maxYaw, pt.yaw);
+            }
 
-            if (std::isfinite(history[i - 1].yaw)) {
+            if (i > 0 && std::isfinite(history[i - 1].yaw)) {
                 const double dYaw = std::abs(pt.yaw - history[i - 1].yaw);
                 // 弧度制偏航角在 ±π 或 [0, 2π] 附近突变环绕特征 (跳变幅度约为 2π)
                 const bool wrapSignedPi = (std::abs(pt.yaw) <= 3.2 && std::abs(history[i - 1].yaw) <= 3.2);
@@ -112,7 +114,15 @@ TrajectoryVerificationReport FunctionalVerifier::VerifyTrajectory(const std::vec
         if (i > 0) {
             const auto& prevPt = history[i - 1];
             double dt = pt.sim_time - prevPt.sim_time;
-            if (dt > 1e-6) {
+            if (std::isfinite(pt.sim_time) && std::isfinite(prevPt.sim_time) && dt <= 0.0) {
+                report.nonMonotonicTimeCount++;
+                if (report.nonMonotonicTimeCount <= 3) {
+                    std::stringstream ss;
+                    ss << "WARNING: Non-increasing sim_time at step " << i
+                       << " (prev=" << prevPt.sim_time << " s, curr=" << pt.sim_time << " s)";
+                    report.warnings.push_back(ss.str());
+                }
+            } else if (dt > 1e-6) {
                 // Approximate distance in meters (using 1 deg ≈ 111,000m), normalizing ±180° wrap
                 double dLatM = (pt.lat - prevPt.lat) * 111000.0;
                 double dLonDeg = pt.lon - prevPt.lon;

@@ -22,6 +22,8 @@ struct PeAnalysisReport {
     std::string filePath;
     std::string architecture; // "x64" or "x86" or "Unknown"
     bool is64Bit;
+    bool isDebugCrt = false;
+    bool isStaticCrt = false;
     std::string crtLinkage;    // "Dynamic (MD/MDd)", "Static (MT/MTd)", or "Unknown"
     std::vector<ImportedDllInfo> importedDlls;
     std::vector<ExportedSymbolInfo> exportedSymbols;
@@ -39,6 +41,8 @@ public:
     static PeAnalysisReport AnalyzeDll(const std::string& dllPath,
                                        const std::vector<std::string>& extraSearchPaths = {},
                                        const std::vector<std::string>& requiredExports = { "Model_Init", "Model_Step", "Model_Destroy" });
+
+    static bool IsApiSetDll(const std::string& dllName);
 
 private:
     static bool ResolveDllLocation(const std::string& dllName,

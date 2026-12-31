@@ -154,8 +154,9 @@ std::string ReportGenerator::GenerateHtml(const CombinedPrecheckReport& report) 
         if (loadRanTop && !loadSkippedTop
             && (!report.loadReport.isLoaded || report.loadReport.missingSymbolCount > 0)) anyFail = true;
         if (perfRanTop) {
-            if (report.perfReport.realtimeVerdict == "FAIL") anyFail = true;
-            else if (report.perfReport.realtimeVerdict == "WARNING") anyWarn = true;
+            if (report.perfReport.realtimeVerdict == "FAIL" || report.perfReport.abortedDueToMemory) anyFail = true;
+            else if (report.perfReport.realtimeVerdict == "WARNING"
+                     || report.perfReport.realtimeVerdict == "CANCELLED") anyWarn = true;
         }
         if (trajRanTop && !report.trajReport.overallPass) anyFail = true;
         if (report.multiThreadReport.verdict == "FAIL") anyFail = true;
@@ -265,12 +266,15 @@ std::string ReportGenerator::GenerateHtml(const CombinedPrecheckReport& report) 
     } else {
         html << "Avg: " << report.perfReport.avgTimeMs << " ms, Max: " << report.perfReport.maxTimeMs << " ms</td><td class=\""
              << (report.perfReport.realtimeVerdict == "PASS" ? "pass\">PASS"
-                : (report.perfReport.realtimeVerdict == "WARNING" ? "warn\">WARNING" : "fail\">FAIL"))
+                : (report.perfReport.realtimeVerdict == "WARNING" ? "warn\">WARNING"
+                   : (report.perfReport.realtimeVerdict == "CANCELLED" ? "warn\">CANCELLED" : "fail\">FAIL")))
              << "</td></tr>\n";
     }
     html << "    <tr><td>6. 内存泄露监测</td><td>每 10k 次 UserMain 内存增长</td><td>";
     if (!perfRan) {
         html << "未执行压测</td><td class=\"warn\">N/A</td></tr>\n";
+    } else if (report.perfReport.abortedDueToMemory) {
+        html << report.perfReport.memoryLeakRateMBPer10k << " MB / 10k</td><td class=\"fail\">FAIL (超限中止)</td></tr>\n";
     } else {
         html << report.perfReport.memoryLeakRateMBPer10k << " MB / 10k</td><td class=\""
              << (report.perfReport.memoryLeakRateMBPer10k < 5.0 ? "pass\">PASS" : "warn\">WARN") << "</td></tr>\n";
@@ -672,6 +676,7 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
     int duplicateTypes = 0, odrConflicts = 0, namespaceRisks = 0;
     bool headerConflictsPass = true;
     int dllTotal = 0, dllPePass = 0, dllLoadAttempted = 0, dllLoadPass = 0, dllLoadSkip = 0, missingExports = 0;
+    bool anyStaticCrt = false;
     bool peRan = false;
     for (const auto& m : fleetReport.modelReports) {
         headerTotal += static_cast<int>(m.headerReports.size());
@@ -681,6 +686,9 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
         for (const auto& d : m.dllReports) {
             ++dllTotal;
             if (d.peReport.overallPass) ++dllPePass;
+            if (!d.peReport.isDebugCrt && d.peReport.isArchMatch && d.peReport.isStaticCrt) {
+                anyStaticCrt = true;
+            }
             if (IsLoadSkipped(d.loadReport)) {
                 ++dllLoadSkip;
             } else {
@@ -728,8 +736,9 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
     if (!headerConflictsPass) anyFail = true;
     if (libTotal > 0 && libPass < libTotal) anyFail = true;
     if (perfRan) {
-        if (fleetReport.perfReport.realtimeVerdict == "FAIL") anyFail = true;
-        else if (fleetReport.perfReport.realtimeVerdict == "WARNING") anyWarn = true;
+        if (fleetReport.perfReport.realtimeVerdict == "FAIL" || fleetReport.perfReport.abortedDueToMemory) anyFail = true;
+        else if (fleetReport.perfReport.realtimeVerdict == "WARNING"
+                 || fleetReport.perfReport.realtimeVerdict == "CANCELLED") anyWarn = true;
     }
     if (fleetReport.trajectoryModelsTested > 0
         && fleetReport.trajectoryModelsPassed != fleetReport.trajectoryModelsTested) anyFail = true;
@@ -739,6 +748,7 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
     else if (fleetReport.multiThreadReport.verdict == "WARNING") anyWarn = true;
     if (multiObjectFailed > 0 || fleetMoFail) anyFail = true;
     else if (multiObjectWarned > 0 || fleetMoWarn) anyWarn = true;
+    if (anyStaticCrt) anyWarn = true;
     if (!fleetReport.overallPass && peRan) anyFail = true;
 
     const bool anyRan = packageRan || perfRan || multiModelRan || multiThreadRan || multiObjectRan;
@@ -817,13 +827,16 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
         html << "Avg: " << fleetReport.perfReport.avgTimeMs << " ms, Max: "
              << fleetReport.perfReport.maxTimeMs << " ms</td><td class=\""
              << (fleetReport.perfReport.realtimeVerdict == "PASS" ? "pass\">PASS"
-                : (fleetReport.perfReport.realtimeVerdict == "WARNING" ? "warn\">WARNING" : "fail\">FAIL"))
+                : (fleetReport.perfReport.realtimeVerdict == "WARNING" ? "warn\">WARNING"
+                   : (fleetReport.perfReport.realtimeVerdict == "CANCELLED" ? "warn\">CANCELLED" : "fail\">FAIL")))
              << "</td></tr>\n";
     }
 
     html << "    <tr><td>6. 内存泄露监测</td><td>每 10k 次 UserMain 内存增长</td><td>";
     if (!perfRan) {
         html << "未执行压测</td><td class=\"warn\">N/A</td></tr>\n";
+    } else if (fleetReport.perfReport.abortedDueToMemory) {
+        html << fleetReport.perfReport.memoryLeakRateMBPer10k << " MB / 10k</td><td class=\"fail\">FAIL (超限中止)</td></tr>\n";
     } else {
         html << fleetReport.perfReport.memoryLeakRateMBPer10k << " MB / 10k</td><td class=\""
              << (fleetReport.perfReport.memoryLeakRateMBPer10k < 5.0 ? "pass\">PASS" : "warn\">WARN")
@@ -1109,23 +1122,6 @@ std::string ReportGenerator::GenerateFleetHtml(const FleetSessionReport& fleetRe
     }
     for (const auto& model : fleetReport.multiObjectReports) {
         html << "  <div class=\"model-section\"><h3>型号: " << EscapeHtml(model.modelName) << "</h3>\n";
-        const bool hasMappingMeta = model.configured
-            && (!model.mappingProfile.dllPath.empty()
-                || !model.mappingProfile.createFunction.functionName.empty());
-        if (hasMappingMeta) {
-            const auto& mapping = model.mappingProfile;
-            html << "    <div class=\"card\"><p><b>DLL:</b> <code>"
-                 << EscapeHtml(mapping.dllPath) << "</code></p><p><b>头文件:</b> <code>"
-                 << EscapeHtml(mapping.headerPath) << "</code></p><p><b>生命周期映射:</b> "
-                 << EscapeHtml(mapping.createFunction.functionName) << " → "
-                 << EscapeHtml(mapping.initFunction.functionName) << " → "
-                 << EscapeHtml(mapping.stepFunction.functionName) << " → "
-                 << EscapeHtml(mapping.destroyFunction.functionName)
-                 << "</p><p><b>输出字段:</b> lat=" << EscapeHtml(mapping.latitudeField)
-                 << "，lon=" << EscapeHtml(mapping.longitudeField)
-                 << " | ABI 验证: " << (mapping.abiValidated ? "PASS" : "N/A")
-                 << "</p></div>\n";
-        }
         if (!model.configured) {
             html << "    <p class=\"warn\">N/A — 未完成多对象接口映射</p>\n";
         } else if (!model.harnessCompiled || model.report.verdict.empty()) {

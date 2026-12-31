@@ -3,7 +3,6 @@
 #include "../utils/QtEncoding.h"
 #include <QCoreApplication>
 #include <QDir>
-#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QStringList>
@@ -678,7 +677,7 @@ static double g_sessionDt = 0.02;
 extern "C" __declspec(dllexport) int MoPool_Prepare(
     const double* dvals, int nd, const int* ivals, int ni,
     int objectCount, double dt) {
-    if (objectCount < 1 || dt <= 0.0) return -1;
+    if (objectCount < 1 || !std::isfinite(dt) || dt <= 0.0) return -1;
     g_sessionDt = dt;
 )CPP";
     ss << BuildPerObjectRandomPreamble(enabled);
@@ -750,20 +749,132 @@ static std::wstring Utf8ToWide(const std::string& utf8) {
     return w;
 }
 
-/** Copy *.dll under searchDirs into destDir so LoadLibrary(ALTERED_PATH) finds deps.
- *  Never overwrite harnessDllPath (same basename as model DLL is a common collision). */
-static void CopyDependencyDllsBesideHarness(const std::vector<std::string>& searchDirs,
-                                            const std::string& destDir,
-                                            const std::string& harnessDllPath,
-                                            std::string& log) {
-    if (destDir.empty()) return;
-    std::string harnessName;
-    {
-        const size_t slash = harnessDllPath.find_last_of("/\\");
-        harnessName = (slash == std::string::npos)
-            ? harnessDllPath : harnessDllPath.substr(slash + 1);
+static bool IsDebugDllCandidate(const std::string& fullPath,
+                                const std::string& rootDir,
+                                const std::string& fileName,
+                                const std::set<std::string>& allLowerStems) {
+    std::string rel = fullPath;
+    if (!rootDir.empty() && fullPath.size() > rootDir.size()) {
+        std::string lowFull = fullPath;
+        std::string lowRoot = rootDir;
+        std::transform(lowFull.begin(), lowFull.end(), lowFull.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        std::transform(lowRoot.begin(), lowRoot.end(), lowRoot.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (lowFull.compare(0, lowRoot.size(), lowRoot) == 0) {
+            rel = fullPath.substr(lowRoot.size());
+        }
     }
-    std::set<std::string> copiedNames;
+    std::string relLow = rel;
+    std::transform(relLow.begin(), relLow.end(), relLow.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    for (char& ch : relLow) if (ch == '/') ch = '\\';
+    if (!relLow.empty() && relLow.front() != '\\') relLow = "\\" + relLow;
+    if (relLow.find("\\debug\\") != std::string::npos) return true;
+
+    std::string stem = fileName;
+    const size_t dot = stem.find_last_of('.');
+    if (dot != std::string::npos) stem.resize(dot);
+    std::transform(stem.begin(), stem.end(), stem.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (stem.size() > 2 && (stem.compare(stem.size() - 2, 2, "_d") == 0
+                            || stem.compare(stem.size() - 2, 2, "-d") == 0)) return true;
+    if (stem.size() > 6 && (stem.compare(stem.size() - 6, 6, "_debug") == 0
+                            || stem.compare(stem.size() - 6, 6, "-debug") == 0)) return true;
+    if (stem.size() > 1 && stem.back() == 'd'
+        && allLowerStems.count(stem.substr(0, stem.size() - 1)) > 0) return true;
+    return false;
+}
+
+bool UserCodeHarness::IsValidRandomVarName(const std::string& name, std::string* outReason) {
+    if (name.empty()) {
+        if (outReason) *outReason = "变量名不能为空";
+        return false;
+    }
+    if (!std::isalpha(static_cast<unsigned char>(name[0])) && name[0] != '_') {
+        if (outReason) *outReason = "变量名只能包含英文字母、数字和下划线，且不能以数字开头";
+        return false;
+    }
+    for (char c : name) {
+        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_') {
+            if (outReason) *outReason = "变量名只能包含英文字母、数字和下划线，且不能以数字开头";
+            return false;
+        }
+    }
+    static const std::set<std::string> kCpp14Keywords = {
+        "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor",
+        "bool", "break", "case", "catch", "char", "char16_t", "char32_t", "class",
+        "compl", "const", "constexpr", "const_cast", "continue", "decltype",
+        "default", "delete", "do", "double", "dynamic_cast", "else", "enum",
+        "explicit", "export", "extern", "false", "float", "for", "friend", "goto",
+        "if", "inline", "int", "long", "mutable", "namespace", "new", "noexcept",
+        "not", "not_eq", "nullptr", "operator", "or", "or_eq", "private",
+        "protected", "public", "register", "reinterpret_cast", "return", "short",
+        "signed", "sizeof", "static", "static_assert", "static_cast", "struct",
+        "switch", "template", "this", "thread_local", "throw", "true", "try",
+        "typedef", "typeid", "typename", "union", "unsigned", "using", "virtual",
+        "void", "volatile", "wchar_t", "while", "xor", "xor_eq"
+    };
+    if (kCpp14Keywords.count(name) > 0) {
+        if (outReason) *outReason = "变量名不能是 C++ 保留关键字: " + name;
+        return false;
+    }
+    return true;
+}
+
+RandomValueBlob UserCodeHarness::SampleVars(const std::vector<RandomVarDef>& enabledVars,
+                                            uint32_t seed, int objectCount) {
+    RandomValueBlob blob;
+    if (objectCount < 1) objectCount = 1;
+    blob.objectCount = objectCount;
+    std::mt19937 rng(seed);
+    std::ostringstream sum;
+    for (int objectId = 0; objectId < objectCount; ++objectId) {
+        if (objectCount > 1) sum << "obj" << objectId << ":{";
+        for (const auto& v : enabledVars) {
+            if (v.type == RandomVarType::Int) {
+                double loD = std::isfinite(v.minValue) ? std::floor(v.minValue) : 0.0;
+                double hiD = std::isfinite(v.maxValue) ? std::floor(v.maxValue) : 0.0;
+                if (hiD < loD) std::swap(hiD, loD);
+                loD = (std::max)(static_cast<double>(INT_MIN), (std::min)(loD, static_cast<double>(INT_MAX)));
+                hiD = (std::max)(static_cast<double>(INT_MIN), (std::min)(hiD, static_cast<double>(INT_MAX)));
+                std::uniform_int_distribution<int> dist(static_cast<int>(loD), static_cast<int>(hiD));
+                int x = dist(rng);
+                blob.ints.push_back(x);
+                sum << v.name << "=" << x << " ";
+            } else {
+                double lo = std::isfinite(v.minValue) ? v.minValue : 0.0;
+                double hi = std::isfinite(v.maxValue) ? v.maxValue : 1.0;
+                if (hi < lo) std::swap(hi, lo);
+                std::uniform_real_distribution<double> dist(lo, hi);
+                double x = dist(rng);
+                blob.doubles.push_back(x);
+                sum << v.name << "=" << x << " ";
+            }
+        }
+        if (objectCount > 1) sum << "} ";
+    }
+    blob.summary = sum.str();
+    return blob;
+}
+
+/** Copy Release *.dll under searchDirs into destDir so LoadLibrary(ALTERED_PATH) finds deps.
+ *  Skips debug/ subdirectories and Debug-named DLLs; never overwrites harnessDllPath. */
+void UserCodeHarness::CopyReleaseDependencyDlls(const std::vector<std::string>& searchDirs,
+                                                const std::string& destDir,
+                                                const std::string& harnessDllPath,
+                                                std::string& log) {
+    if (destDir.empty()) return;
+    struct FoundDll {
+        std::string fullPath;
+        std::string rootDir;
+        std::string fileName;
+        std::string lowerName;
+        std::string lowerStem;
+    };
+    std::vector<FoundDll> discovered;
+    std::set<std::string> allLowerStems;
+
     for (const auto& root : searchDirs) {
         if (root.empty()) continue;
         std::vector<std::string> stack;
@@ -792,31 +903,50 @@ static void CopyDependencyDllsBesideHarness(const std::vector<std::string>& sear
                 const wchar_t* ext = wcsrchr(data.cFileName, L'.');
                 if (!ext || _wcsicmp(ext, L".dll") != 0) continue;
                 if (wcsstr(data.cFileName, L"__run") != nullptr) continue;
-                if (!harnessName.empty() && _stricmp(u8Name.c_str(), harnessName.c_str()) == 0) {
-                    log += "INFO: 跳过与 Harness 同名的模型 DLL（避免覆盖）: ";
-                    log += u8Name;
-                    log += "\n";
-                    continue;
-                }
+
                 std::string lowerName = u8Name;
                 std::transform(lowerName.begin(), lowerName.end(), lowerName.begin(),
                                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                if (!copiedNames.insert(lowerName).second) continue;
-                const std::string dest = destDir + "\\" + u8Name;
-                if (_stricmp(full.c_str(), dest.c_str()) == 0) {
-                    continue;
-                }
-                if (!harnessDllPath.empty()
-                    && _stricmp(dest.c_str(), harnessDllPath.c_str()) == 0) {
-                    continue;
-                }
-                if (CopyFileW(Utf8ToWide(full).c_str(), Utf8ToWide(dest).c_str(), FALSE)) {
-                    log += "INFO: 已复制依赖 DLL 到 Harness 目录: ";
-                    log += u8Name;
-                    log += "\n";
-                }
+                std::string lowerStem = lowerName;
+                const size_t dot = lowerStem.find_last_of('.');
+                if (dot != std::string::npos) lowerStem.resize(dot);
+
+                allLowerStems.insert(lowerStem);
+                discovered.push_back({ full, root, u8Name, lowerName, lowerStem });
             } while (FindNextFileW(find, &data));
             FindClose(find);
+        }
+    }
+
+    // Sort deterministically so Release/ paths always take precedence over ambiguous ones.
+    std::sort(discovered.begin(), discovered.end(), [](const FoundDll& a, const FoundDll& b) {
+        return a.fullPath < b.fullPath;
+    });
+
+    std::string harnessName;
+    {
+        const size_t slash = harnessDllPath.find_last_of("/\\");
+        harnessName = (slash == std::string::npos)
+            ? harnessDllPath : harnessDllPath.substr(slash + 1);
+    }
+
+    std::set<std::string> copiedNames;
+    // Pass 1: copy only non-Debug DLLs (Release / neutral).
+    for (const auto& dll : discovered) {
+        if (IsDebugDllCandidate(dll.fullPath, dll.rootDir, dll.fileName, allLowerStems)) {
+            log += "INFO: 跳过 Debug 依赖 DLL（避免混入 Release Harness）: " + dll.fileName + "\n";
+            continue;
+        }
+        if (!harnessName.empty() && _stricmp(dll.fileName.c_str(), harnessName.c_str()) == 0) {
+            log += "INFO: 跳过与 Harness 同名的模型 DLL（避免覆盖）: " + dll.fileName + "\n";
+            continue;
+        }
+        if (!copiedNames.insert(dll.lowerName).second) continue;
+        const std::string dest = destDir + "\\" + dll.fileName;
+        if (_stricmp(dll.fullPath.c_str(), dest.c_str()) == 0) continue;
+        if (!harnessDllPath.empty() && _stricmp(dest.c_str(), harnessDllPath.c_str()) == 0) continue;
+        if (CopyFileW(Utf8ToWide(dll.fullPath).c_str(), Utf8ToWide(dest).c_str(), FALSE)) {
+            log += "INFO: 已复制 Release 依赖 DLL 到 Harness 目录: " + dll.fileName + "\n";
         }
     }
 }
@@ -848,35 +978,130 @@ static std::string StripTrailingSlashForQuote(std::string p) {
     return p;
 }
 
+static std::string DetectV143ToolsetVersion(const std::string& vcvarsPath) {
+    const std::string normVcvars = NormalizeWinPath(vcvarsPath);
+    const size_t slash = normVcvars.find_last_of("\\/");
+    if (slash == std::string::npos) return {};
+    const std::string verFile = normVcvars.substr(0, slash) + "\\Microsoft.VCToolsVersion.v143.default.txt";
+    std::ifstream ifs(Utf8ToWidePath(verFile).c_str());
+    if (!ifs.is_open()) return {};
+    std::string line;
+    if (!std::getline(ifs, line)) return {};
+    // Trim whitespace / CR / LF / UTF-8 BOM
+    if (line.size() >= 3
+        && static_cast<unsigned char>(line[0]) == 0xEF
+        && static_cast<unsigned char>(line[1]) == 0xBB
+        && static_cast<unsigned char>(line[2]) == 0xBF) {
+        line.erase(0, 3);
+    }
+    while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back()))) line.pop_back();
+    size_t begin = 0;
+    while (begin < line.size() && std::isspace(static_cast<unsigned char>(line[begin]))) ++begin;
+    line.erase(0, begin);
+    if (line.empty()) return {};
+    bool hasDot = false;
+    bool prevDot = true;
+    for (char ch : line) {
+        if (ch == '.') {
+            if (prevDot) return {};
+            hasDot = true;
+            prevDot = true;
+        } else if (std::isdigit(static_cast<unsigned char>(ch))) {
+            prevDot = false;
+        } else {
+            return {};
+        }
+    }
+    if (!hasDot || prevDot) return {};
+    return line;
+}
+
+static bool EnsureDirTreeUtf8(const std::string& utf8Dir);
+static bool WriteTextFileUtf8Path(const std::string& utf8Path, const std::string& content, std::string& err);
+
 bool UserCodeHarness::InvokeCl(const UserHarnessConfig& config, const std::string& srcPath,
-                               const std::string& outDll, std::string& log) const {
+                               const std::string& outDll, std::string& log,
+                               std::shared_ptr<std::atomic<bool>> cancelFlag) const {
     std::string vcvars = FindVcVars64Bat();
     if (vcvars.empty()) {
         log += "ERROR: 未找到 vcvars64.bat，请确认已安装 Visual Studio C++ 工具集。\n";
         return false;
     }
 
-    std::ostringstream cmd;
-    cmd << "cmd.exe /C \"call \"" << vcvars << "\" >nul && ";
-    cmd << "cl.exe /nologo /LD /EHa /std:c++14 /O2 /utf-8 /DNOMINMAX ";
-    cmd << "/Fe\"" << StripTrailingSlashForQuote(outDll) << "\" ";
+    const std::string work = config.workDir.empty()
+        ? qToUtf8(QFileInfo(qUtf8(outDll)).absolutePath())
+        : config.workDir;
+    const std::string base = config.outputBaseName.empty() ? "UserHarness" : config.outputBaseName;
+    const std::string objPath = NormalizeWinPath(work + "\\" + base + ".obj");
+    const std::string rspPath = NormalizeWinPath(work + "\\" + base + ".rsp");
+    const std::string linkRspPath = NormalizeWinPath(work + "\\" + base + "_link.rsp");
+    const std::string batPath = NormalizeWinPath(work + "\\" + base + "_build.bat");
+
+    // Separate compiler and linker response files via cl.exe /c + link.exe /DLL so long
+    // /I, /LIBPATH, and .lib lists never hit cmd.exe 8191-char limits or D9002 warnings.
+    std::ostringstream rsp;
+    rsp << "/nologo\n"
+        << "/c\n"
+        << "/EHa\n"
+        << "/std:c++14\n"
+        << "/O2\n"
+        << "/utf-8\n"
+        << "/DNOMINMAX\n"
+        << "/wd4819\n"
+        << "/Fo\"" << StripTrailingSlashForQuote(objPath) << "\"\n";
     for (const auto& inc : config.includeDirs) {
-        cmd << "/I\"" << StripTrailingSlashForQuote(inc) << "\" ";
+        rsp << "/I\"" << StripTrailingSlashForQuote(NormalizeWinPath(inc)) << "\"\n";
     }
     for (const auto& h : config.headerPaths) {
-        size_t pos = h.find_last_of("/\\");
+        const std::string normH = NormalizeWinPath(h);
+        size_t pos = normH.find_last_of("\\/");
         if (pos != std::string::npos) {
-            cmd << "/I\"" << StripTrailingSlashForQuote(h.substr(0, pos)) << "\" ";
+            rsp << "/I\"" << StripTrailingSlashForQuote(normH.substr(0, pos)) << "\"\n";
         }
     }
-    cmd << "\"" << StripTrailingSlashForQuote(srcPath) << "\" /link ";
+    rsp << "\"" << StripTrailingSlashForQuote(NormalizeWinPath(srcPath)) << "\"\n";
+
+    std::ostringstream linkRsp;
+    linkRsp << "/nologo\n"
+            << "/DLL\n"
+            << "/OUT:\"" << StripTrailingSlashForQuote(NormalizeWinPath(outDll)) << "\"\n"
+            << "\"" << StripTrailingSlashForQuote(objPath) << "\"\n";
     for (const auto& lp : config.libPaths) {
-        cmd << "/LIBPATH:\"" << StripTrailingSlashForQuote(lp) << "\" ";
+        linkRsp << "/LIBPATH:\"" << StripTrailingSlashForQuote(NormalizeWinPath(lp)) << "\"\n";
     }
     for (const auto& lib : config.linkLibs) {
-        cmd << "\"" << StripTrailingSlashForQuote(lib) << "\" ";
+        linkRsp << "\"" << StripTrailingSlashForQuote(NormalizeWinPath(lib)) << "\"\n";
     }
-    cmd << "\"";
+
+    std::string writeErr;
+    if (!WriteTextFileUtf8Path(rspPath, rsp.str(), writeErr)) {
+        log += "ERROR: 写入编译响应文件失败: " + writeErr;
+        return false;
+    }
+    if (!WriteTextFileUtf8Path(linkRspPath, linkRsp.str(), writeErr)) {
+        log += "ERROR: 写入链接响应文件失败: " + writeErr;
+        return false;
+    }
+
+    const std::string normVcvars = NormalizeWinPath(vcvars);
+    const std::string v143Ver = DetectV143ToolsetVersion(normVcvars);
+    std::ostringstream bat;
+    bat << "@echo off\r\n"
+        << "chcp 65001 >nul\r\n";
+    if (!v143Ver.empty()) {
+        bat << "call \"" << normVcvars << "\" -vcvars_ver=" << v143Ver << " >nul\r\n";
+        log += "INFO: 使用 MSVC v143 (VS 2022) 工具集: " + v143Ver + "\n";
+    } else {
+        bat << "call \"" << normVcvars << "\" >nul\r\n";
+    }
+    bat << "if errorlevel 1 exit /b %errorlevel%\r\n"
+        << "cl.exe @\"" << rspPath << "\"\r\n"
+        << "if errorlevel 1 exit /b %errorlevel%\r\n"
+        << "link.exe @\"" << linkRspPath << "\"\r\n";
+    if (!WriteTextFileUtf8Path(batPath, bat.str(), writeErr)) {
+        log += "ERROR: 写入编译脚本失败: " + writeErr;
+        return false;
+    }
 
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
@@ -891,7 +1116,7 @@ bool UserCodeHarness::InvokeCl(const UserHarnessConfig& config, const std::strin
     HANDLE hNullIn = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                  &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 
-    // Attach spawned cmd.exe + cl.exe/link.exe tree to a Job Object so timeout kills child tools too.
+    // Attach spawned cmd.exe + cl.exe/link.exe tree to a Job Object so cancel/timeout kills child tools too.
     HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
     if (hJob) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
@@ -906,11 +1131,11 @@ bool UserCodeHarness::InvokeCl(const UserHarnessConfig& config, const std::strin
     si.hStdOutput = hWrite;
     si.hStdError = hWrite;
     PROCESS_INFORMATION pi{};
-    std::string mutableCmd = cmd.str();
-    log += "CMD: " + mutableCmd + "\n";
+    std::string mutableCmd = "cmd.exe /D /C \"" + batPath + "\"";
+    log += "CMD: cl.exe @\"" + rspPath + "\"\n";
 
     std::wstring wCmd = Utf8ToWide(mutableCmd);
-    std::wstring wDir = config.workDir.empty() ? std::wstring() : Utf8ToWide(config.workDir);
+    std::wstring wDir = work.empty() ? std::wstring() : Utf8ToWide(NormalizeWinPath(work));
     BOOL ok = CreateProcessW(nullptr, wCmd.empty() ? nullptr : &wCmd[0], nullptr, nullptr, TRUE,
                              CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr,
                              wDir.empty() ? nullptr : wDir.c_str(),
@@ -928,17 +1153,22 @@ bool UserCodeHarness::InvokeCl(const UserHarnessConfig& config, const std::strin
     }
     ResumeThread(pi.hThread);
 
-    // 编译期间必须保持事件循环运转，否则等候弹框的进度动画会整段停住（绿条不动）。
-    // 用 steady_clock 计时，避免连续输出绕过 120s 超时；攒完原始字节后统一按行解码避免截断中文。
     std::string rawOutput;
     char buf[1024];
-    const DWORD waitSliceMs = 60;
+    const DWORD waitSliceMs = 50;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
     bool timedOut = false;
+    bool cancelled = false;
     for (;;) {
+        if (cancelFlag && cancelFlag->load()) {
+            cancelled = true;
+            if (hJob) TerminateJobObject(hJob, 1);
+            TerminateProcess(pi.hProcess, 1);
+            break;
+        }
         DWORD available = 0;
         if (!PeekNamedPipe(hRead, nullptr, 0, nullptr, &available, nullptr))
-            break;  // 写端已关闭，输出结束
+            break;
         if (available > 0) {
             const DWORD want = available < sizeof(buf) ? available : static_cast<DWORD>(sizeof(buf));
             DWORD rd = 0;
@@ -956,16 +1186,15 @@ bool UserCodeHarness::InvokeCl(const UserHarnessConfig& config, const std::strin
         }
         if (std::chrono::steady_clock::now() >= deadline) {
             timedOut = true;
-            if (hJob) {
-                TerminateJobObject(hJob, 1);
-            }
+            if (hJob) TerminateJobObject(hJob, 1);
             TerminateProcess(pi.hProcess, 1);
             break;
         }
-        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
     }
     log += qToUtf8(qDecodeLog(rawOutput));
-    if (timedOut) {
+    if (cancelled) {
+        log += "ERROR: 编译已取消\n";
+    } else if (timedOut) {
         log += "ERROR: cl.exe 编译超时（120 秒）\n";
     }
     WaitForSingleObject(pi.hProcess, 5000);
@@ -976,10 +1205,8 @@ bool UserCodeHarness::InvokeCl(const UserHarnessConfig& config, const std::strin
     if (hJob) CloseHandle(hJob);
     CloseHandle(hRead);
 
-    if (timedOut || exitCode != 0) {
+    if (cancelled || timedOut || exitCode != 0) {
         log += "ERROR: cl.exe 退出码 " + std::to_string(exitCode) + "\n";
-        // 被测模型若在 DETACH 阶段死循环，其 DLL 无法卸载（仍被本进程占用），
-        // 链接器会报 LNK1104；这里给出可操作的提示，避免用户无从下手。
         if (log.find("LNK1104") != std::string::npos)
             log += "提示：输出 DLL 无法覆盖，通常是该型号的模块在卸载时卡死导致文件仍被占用，"
                    "重启工具后即可重新编译。\n";
@@ -1032,7 +1259,8 @@ static bool WriteTextFileUtf8Path(const std::string& utf8Path, const std::string
     return true;
 }
 
-CompileResult UserCodeHarness::Compile(const UserHarnessConfig& config) {
+CompileResult UserCodeHarness::Compile(const UserHarnessConfig& config,
+                                        std::shared_ptr<std::atomic<bool>> cancelFlag) {
     CompileResult result;
     Unload();
 
@@ -1056,13 +1284,9 @@ CompileResult UserCodeHarness::Compile(const UserHarnessConfig& config) {
     std::set<std::string> seenVarNames;
     for (const auto& v : config.randomVars) {
         if (!v.enabled || v.name.empty()) continue;
-        // validate identifier
-        bool okName = (isalpha(static_cast<unsigned char>(v.name[0])) || v.name[0] == '_');
-        for (char c : v.name) {
-            if (!isalnum(static_cast<unsigned char>(c)) && c != '_') okName = false;
-        }
-        if (!okName) {
-            result.log += "ERROR: 非法变量名: " + v.name + "\n";
+        std::string varReason;
+        if (!IsValidRandomVarName(v.name, &varReason)) {
+            result.log += "ERROR: " + varReason + "\n";
             return result;
         }
         if (!seenVarNames.insert(v.name).second) {
@@ -1138,11 +1362,11 @@ CompileResult UserCodeHarness::Compile(const UserHarnessConfig& config) {
         std::wstring wDll = Utf8ToWide(dllPath);
         if (!wDll.empty()) DeleteFileW(wDll.c_str());
     }
-    if (!InvokeCl(cfg, srcPath, dllPath, result.log)) {
+    if (!InvokeCl(cfg, srcPath, dllPath, result.log, cancelFlag)) {
         return result;
     }
 
-    CopyDependencyDllsBesideHarness(m_dllSearchDirs, work, dllPath, result.log);
+    CopyReleaseDependencyDlls(m_dllSearchDirs, work, dllPath, result.log);
 
     std::string err;
     if (!LoadCompiledDll(dllPath, err)) {
@@ -1158,14 +1382,10 @@ CompileResult UserCodeHarness::Compile(const UserHarnessConfig& config) {
 
 bool UserCodeHarness::LoadCompiledDll(const std::string& dllPath, std::string& err) {
     Unload();
-    struct DllDirGuard {
-        ~DllDirGuard() { SetDllDirectoryW(nullptr); }
-    } dllDirGuard;
-    ApplyDllSearchPaths();
-
     std::string loadError;
     // 加载私有副本且从不卸载：既保证每次都是全新的模块状态，又不会执行被测模块的 DETACH。
-    m_hModule = LoadPrivateModuleCopy(dllPath, std::string(), nullptr, &loadError);
+    // extraSearchDirs 与 SetDllDirectoryW 在 SehHelper 内受全局互斥锁保护，避免多线程竞态。
+    m_hModule = LoadPrivateModuleCopy(dllPath, std::string(), nullptr, &loadError, m_dllSearchDirs);
     if (!m_hModule) {
         err = loadError + "（请确认 models/ 下的第三方 .dll 存在；工具会尝试复制到 Harness 输出目录）\n";
         return false;
@@ -1204,32 +1424,7 @@ void UserCodeHarness::SetEnabledRandomVars(const std::vector<RandomVarDef>& vars
 }
 
 RandomValueBlob UserCodeHarness::Sample(uint32_t seed) const {
-    RandomValueBlob blob;
-    std::mt19937 rng(seed);
-    std::ostringstream sum;
-    for (const auto& v : m_enabledVars) {
-        if (v.type == RandomVarType::Int) {
-            double loD = std::isfinite(v.minValue) ? std::floor(v.minValue) : 0.0;
-            double hiD = std::isfinite(v.maxValue) ? std::floor(v.maxValue) : 0.0;
-            if (hiD < loD) std::swap(hiD, loD);
-            loD = (std::max)(static_cast<double>(INT_MIN), (std::min)(loD, static_cast<double>(INT_MAX)));
-            hiD = (std::max)(static_cast<double>(INT_MIN), (std::min)(hiD, static_cast<double>(INT_MAX)));
-            std::uniform_int_distribution<int> dist(static_cast<int>(loD), static_cast<int>(hiD));
-            int x = dist(rng);
-            blob.ints.push_back(x);
-            sum << v.name << "=" << x << " ";
-        } else {
-            double lo = std::isfinite(v.minValue) ? v.minValue : 0.0;
-            double hi = std::isfinite(v.maxValue) ? v.maxValue : 1.0;
-            if (hi < lo) std::swap(hi, lo);
-            std::uniform_real_distribution<double> dist(lo, hi);
-            double x = dist(rng);
-            blob.doubles.push_back(x);
-            sum << v.name << "=" << x << " ";
-        }
-    }
-    blob.summary = sum.str();
-    return blob;
+    return SampleVars(m_enabledVars, seed, 1);
 }
 
 typedef int (*FnRunUserTestRaw)(const double*, int, const int*, int, int, double,

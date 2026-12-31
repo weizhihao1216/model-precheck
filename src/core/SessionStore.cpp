@@ -108,8 +108,6 @@ bool SessionStore::Save(const SessionSnapshot& snapshot, QString* error, const Q
     root.insert(QStringLiteral("perfHz"), snapshot.perfHz);
     root.insert(QStringLiteral("perfMemCapMB"), snapshot.perfMemCapMB);
     root.insert(QStringLiteral("threadCount"), snapshot.threadCount);
-    root.insert(QStringLiteral("windowGeometry"),
-                QString::fromLatin1(snapshot.windowGeometry.toBase64()));
 
     QJsonArray models;
     for (const auto& model : snapshot.models)
@@ -164,8 +162,6 @@ bool SessionStore::Load(SessionSnapshot& snapshot, QString* error, const QString
     snapshot.perfHz = (std::isfinite(rawHz) && rawHz > 0.0) ? rawHz : 50.0;
     snapshot.perfMemCapMB = qMax(0, root.value(QStringLiteral("perfMemCapMB")).toInt(256));
     snapshot.threadCount = qBound(1, root.value(QStringLiteral("threadCount")).toInt(4), 256);
-    snapshot.windowGeometry = QByteArray::fromBase64(
-        root.value(QStringLiteral("windowGeometry")).toString().toLatin1());
     for (const auto& v : root.value(QStringLiteral("models")).toArray()) {
         if (v.isObject()) snapshot.models.push_back(modelFromJson(v.toObject()));
     }

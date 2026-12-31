@@ -117,14 +117,14 @@ set(SOURCES
     src/core/PerfProfiler.cpp
     src/core/FunctionalVerifier.h
     src/core/FunctionalVerifier.cpp
+    src/core/TimeScaleTester.h
+    src/core/TimeScaleTester.cpp
     src/core/ConcurrencyTester.h
     src/core/ConcurrencyTester.cpp
     src/core/UserCodeHarness.h
     src/core/UserCodeHarness.cpp
     src/core/MultiObjectHarness.h
     src/core/MultiObjectHarness.cpp
-    src/core/InterfaceMappingProfile.h
-    src/core/InterfaceMappingProfile.cpp
     src/core/SingleThreadMultiObjectTester.h
     src/core/SingleThreadMultiObjectTester.cpp
     src/core/FleetSingleThreadMultiObjectTester.h
@@ -168,10 +168,11 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/sample_models/testcase_kit/CMakeLists.txt")
 endif()
 
 # Explicit smoke target for the generated multi-object adapter DLL and scheduler.
+enable_testing()
+
 add_executable(MultiObjectHarnessSmoke EXCLUDE_FROM_ALL
     tests/MultiObjectHarnessSmoke.cpp
     src/core/MultiObjectHarness.cpp
-    src/core/InterfaceMappingProfile.cpp
     src/core/PackageScanner.cpp
     src/core/PeAnalyzer.cpp
     src/core/SingleThreadMultiObjectTester.cpp
@@ -212,6 +213,30 @@ add_executable(SampleModelsMatrix EXCLUDE_FROM_ALL
 )
 target_compile_definitions(SampleModelsMatrix PRIVATE NOMINMAX)
 target_link_libraries(SampleModelsMatrix PRIVATE Qt5::Core psapi.lib)
+
+add_executable(CoreUnitTests EXCLUDE_FROM_ALL
+    tests/CoreUnitTests.cpp
+    src/core/PackageScanner.cpp
+    src/core/HeaderAnalyzer.cpp
+    src/core/LibAnalyzer.cpp
+    src/core/PeAnalyzer.cpp
+    src/core/DllLoader.cpp
+    src/core/FunctionalVerifier.cpp
+    src/core/TimeScaleTester.cpp
+    src/core/PerfProfiler.cpp
+    src/core/UserCodeHarness.cpp
+    src/core/ConcurrencyTester.cpp
+    src/core/PrecheckSummary.cpp
+    src/core/ReportGenerator.cpp
+    src/utils/MemoryUtils.cpp
+    src/utils/SehHelper.cpp
+)
+target_compile_definitions(CoreUnitTests PRIVATE NOMINMAX)
+target_link_libraries(CoreUnitTests PRIVATE Qt5::Core Qt5::Gui Qt5::PrintSupport psapi.lib)
+
+add_test(NAME CoreUnitTests COMMAND CoreUnitTests "${CMAKE_SOURCE_DIR}/sample_models")
+add_test(NAME StaticPrecheckSmoke COMMAND StaticPrecheckSmoke "${CMAKE_SOURCE_DIR}/sample_models")
+add_test(NAME SampleModelsMatrix COMMAND SampleModelsMatrix "${CMAKE_SOURCE_DIR}/sample_models" "${CMAKE_BINARY_DIR}/sample_models_matrix.csv")
 
 # Install configuration (Default target directory: ${CMAKE_SOURCE_DIR}/dist)
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)

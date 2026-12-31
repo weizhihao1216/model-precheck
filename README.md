@@ -70,15 +70,15 @@
 #### 动态 · CRT / ABI 与跨模块内存
 - **现象**：初始化路径参数带 `c_str()` 读不到路径  
 - **场景 / 原因**：双方 CRT 不匹配、堆隔离  
-- **工具操作**：一键预检 / PE 页看 **CRT MD/MT**；UserMain 由本工具 MSVC 统一编 Harness  
-- **样例**：`CrtMd_A`（/MD）、`CrtMt_B`（/MT）——实测均可 Load+短生命周期 PASS，**仅为 PE 对照**，无跨堆 FAIL 判定  
+- **工具操作**：一键预检 / PE 页看 **CRT MD/MT**；总览在检测到静态 CRT（`/MT`）或 MD/MT 混用时自动标 **警告** 并提示跨堆风险  
+- **样例**：`CrtMd_A`（/MD）、`CrtMt_B`（/MT）  
 - **仍缺**：不能改写厂家 DLL 的 CRT；无「跨堆传 `c_str`」自动化专项
 
 #### 动态 · 倍速调度 / 数值稳定性
-- **现象**：同一枚弹加速到约 50 倍速崩溃  
-- **工具操作**：「UserMain 性能压测」设次数与目标 Hz / **内存上限(MB)**；可在 UserMain 中放大 `step_dt`  
-- **功能实现**：帧预算 PASS/WARN/FAIL；WorkingSet/PrivateUsage 增长超限可提前结束（防 OOM 闪退）  
-- **仍缺**：无内置「N 倍速想定」专项
+- **现象**：同一枚弹加速到约 50 倍速崩溃或数值发散  
+- **工具操作**：「专项测试 · 倍速调度稳定性」输入倍速列表（默认 `1, 5, 10, 20, 50`），固定随机种子依次放大步长 `dt`；压测页也支持设置目标 Hz 与 **内存上限(MB)**  
+- **功能实现**：逐档检测 SEH、返回码、NaN/Inf、经纬度越界与位置跳变；内存增长超限熔断直接判 FAIL  
+- **实现方式**：`TimeScaleTester`、`PerfProfiler`、`PrecheckSummary`
 
 #### 动态 · 内存泄漏监测
 - **工具操作**：性能压测页看泄漏率 / 内存上限  
@@ -204,7 +204,7 @@ YourModelPackage\
 7. **专项测试**：性能/内存/轨迹、多型号并行、多线程、单线程多对象（含跨型号）  
 8. **导出 HTML 报告**  
 
-会话：关闭写入 `exe同级/session/last_session.json`；启动可询问还原。若一键预检异常退出，可查看同级 `precheck_crash_trail.txt` 最后阶段。
+会话：关闭写入 `exe同级/session/last_session.json`；启动可询问还原。
 
 ### 3.4 界面分区一览
 
@@ -280,7 +280,6 @@ ModelPrecheck/
 ```text
 TestModel/<型号名>/
 session/last_session.json
-precheck_crash_trail.txt         # 一键预检阶段轨迹（异常闪退时查阅）
 sample_models/...
 ```
 

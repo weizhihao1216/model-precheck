@@ -92,6 +92,8 @@ class QmlAppController : public QObject {
     Q_PROPERTY(QString specialtyMessage READ specialtyMessage NOTIFY specialtyChanged)
     Q_PROPERTY(QVariantMap specialtyPerformance READ specialtyPerformance NOTIFY specialtyChanged)
     Q_PROPERTY(QVariantList specialtyTrajectory READ specialtyTrajectory NOTIFY specialtyChanged)
+    Q_PROPERTY(QVariantMap specialtyTrajectoryReport READ specialtyTrajectoryReport NOTIFY specialtyChanged)
+    Q_PROPERTY(QVariantMap specialtyTimeScale READ specialtyTimeScale NOTIFY specialtyChanged)
     Q_PROPERTY(QVariantMap specialtyConcurrency READ specialtyConcurrency NOTIFY specialtyChanged)
     Q_PROPERTY(QVariantMap specialtyStaticReport READ specialtyStaticReport NOTIFY specialtyChanged)
     Q_PROPERTY(bool restorePending READ restorePending NOTIFY restoreStateChanged)
@@ -173,6 +175,8 @@ public:
     QString specialtyMessage() const { return m_specialtyMessage; }
     QVariantMap specialtyPerformance() const { return m_specialtyPerformance; }
     QVariantList specialtyTrajectory() const { return m_specialtyTrajectory; }
+    QVariantMap specialtyTrajectoryReport() const { return m_specialtyTrajectoryReport; }
+    QVariantMap specialtyTimeScale() const { return m_specialtyTimeScale; }
     QVariantMap specialtyConcurrency() const { return m_specialtyConcurrency; }
     QVariantMap specialtyStaticReport() const { return m_specialtyStaticReport; }
     bool restorePending() const { return m_restorePending; }
@@ -186,6 +190,7 @@ public:
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void runPrecheck();
     Q_INVOKABLE void cancelPrecheck();
+    Q_INVOKABLE void cancelCurrentTask();
     Q_INVOKABLE void openReport();
     Q_INVOKABLE void exportReport();
     Q_INVOKABLE void selectModel(int modelIndex);
@@ -227,6 +232,7 @@ public:
     Q_INVOKABLE QStringList selectedHeaderSymbols() const;
     Q_INVOKABLE void runSelectedPerformanceTest();
     Q_INVOKABLE void runSelectedTrajectoryTest();
+    Q_INVOKABLE void runSelectedTimeScaleTest(const QString& multipliersCsv = QStringLiteral("1,5,10,20,50"));
     Q_INVOKABLE void runSelectedMultiThreadTest();
     Q_INVOKABLE void runMultiModelParallelTest(const QVariantList& modelIndexes);
     Q_INVOKABLE void runSelectedStaticChecks();
@@ -258,18 +264,9 @@ private:
     SessionModelSnapshot* selectedSnapshotModel();
     const SessionModelSnapshot* selectedSnapshotModel() const;
     void rebuildDashboardFromSnapshot();
-    CompileResult compileSnapshotModel(SessionModelSnapshot& model, int modelIndex);
-    // 一键预检前自动编译：缺少有效 DLL 但已配置模型包与对象代码的型号会先行编译。
-    void ensureModelsCompiledForPrecheck();
+    CompileResult compileSnapshotModel(const SessionModelSnapshot& model, int modelIndex,
+                                       std::shared_ptr<std::atomic<bool>> cancelFlag = nullptr);
     void invalidateSelectedCompilation(const QString& message);
-    void acceptPrecheckSummary(const QVariantList& items, int passCount,
-                               int warnCount, int failCount, int pendingCount,
-                               const QString& timestamp, bool overallPass,
-                               const QString& cachedReportPath);
-    void acceptPrecheckModelDetails(const QVariantList& models);
-    void acceptPrecheckConcurrencyDetails(const QVariantList& reports);
-    void acceptPrecheckHeaderConflicts(const QVariantMap& report);
-    void acceptPrecheckMultiObjectDetails(const QVariantList& reports);
     void loadResultSnapshot();
     void saveResultSnapshot() const;
     void loadReportHistory();
@@ -333,11 +330,16 @@ private:
     QString m_specialtyMessage;
     QVariantMap m_specialtyPerformance;
     QVariantList m_specialtyTrajectory;
+    QVariantMap m_specialtyTrajectoryReport;
+    QVariantMap m_specialtyTimeScale;
     QVariantMap m_specialtyConcurrency;
     QVariantMap m_specialtyStaticReport;
     QThread* m_specialtyThread = nullptr;
+    QThread* m_compileThread = nullptr;
+    QThread* m_multiObjectThread = nullptr;
     QThread* m_precheckThread = nullptr;
     std::shared_ptr<std::atomic<bool>> m_precheckCancelFlag;
+    std::shared_ptr<std::atomic<bool>> m_compileCancelFlag;
     std::shared_ptr<std::atomic<bool>> m_specialtyCancelFlag;
     std::unique_ptr<UserCodeHarness> m_specialtyHarness;
     std::vector<std::unique_ptr<UserCodeHarness>> m_specialtyFleetHarnesses;

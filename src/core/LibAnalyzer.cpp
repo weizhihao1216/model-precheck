@@ -5,6 +5,28 @@
 #include <cstring>
 #include <cstdlib>
 #include <cctype>
+#include <new>
+
+namespace {
+
+bool IsSymIdentChar(unsigned char c) {
+    return std::isalnum(c) || c == '_';
+}
+
+bool ContainsSymbolToken(const std::string& blob, const std::string& symbol) {
+    if (symbol.empty() || blob.size() < symbol.size()) return false;
+    size_t pos = 0;
+    while ((pos = blob.find(symbol, pos)) != std::string::npos) {
+        const bool okBefore = (pos == 0) || !IsSymIdentChar(static_cast<unsigned char>(blob[pos - 1]));
+        const size_t end = pos + symbol.size();
+        const bool okAfter = (end >= blob.size()) || !IsSymIdentChar(static_cast<unsigned char>(blob[end]));
+        if (okBefore && okAfter) return true;
+        pos += 1;
+    }
+    return false;
+}
+
+} // namespace
 
 #ifndef IMAGE_FILE_MACHINE_AMD64
 #define IMAGE_FILE_MACHINE_AMD64 0x8664
@@ -38,12 +60,19 @@ LibAnalysisReport LibAnalyzer::AnalyzeLib(const std::string& libPath,
 
     const std::streamsize sizeSigned = file.tellg();
     file.seekg(0, std::ios::beg);
-    if (sizeSigned < 8) {
-        report.logMessages.push_back("FAIL: LIB 文件大小无效 (< 8 字节)");
+    constexpr std::streamsize kMaxLibSize = static_cast<std::streamsize>(512) * 1024 * 1024;
+    if (sizeSigned < 8 || sizeSigned > kMaxLibSize) {
+        report.logMessages.push_back("FAIL: LIB 文件大小无效或超出分析上限 (< 8 字节或 > 512 MB)");
         return report;
     }
     const size_t contentSize = static_cast<size_t>(sizeSigned);
-    std::string content(contentSize, '\0');
+    std::string content;
+    try {
+        content.resize(contentSize);
+    } catch (const std::bad_alloc&) {
+        report.logMessages.push_back("FAIL: 分配 LIB 文件读取缓冲区内存不足");
+        return report;
+    }
     if (!file.read(&content[0], sizeSigned)) {
         report.logMessages.push_back("FAIL: 读取 LIB 文件内容失败: " + libPath);
         return report;
@@ -170,10 +199,10 @@ LibAnalysisReport LibAnalyzer::AnalyzeLib(const std::string& libPath,
         report.logMessages.push_back("INFO: 鉴定库类型: 静态代码库 (Static Library)");
     }
 
-    // 3. Symbol Search (Informational)
+    // 3. Symbol Search (Informational, token-boundary aware)
     for (const auto& funcName : requiredExports) {
         if (funcName.empty()) continue;
-        if (content.find(funcName) != std::string::npos) {
+        if (ContainsSymbolToken(content, funcName)) {
             report.foundSymbols.push_back(funcName);
             report.logMessages.push_back("INFO: LIB 库包含符号: " + funcName);
         } else {

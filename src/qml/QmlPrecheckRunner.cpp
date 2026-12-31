@@ -86,10 +86,11 @@ CombinedPrecheckReport inspectDll(const std::string& dllPath,
         report.consistencyReport = HeaderAnalyzer::VerifyConsistency(
             report.headerReport.declaredFunctions, exports);
     }
-    if (skipLoad) {
+    const bool effectiveSkipLoad = skipLoad || report.peReport.isDebugCrt;
+    if (effectiveSkipLoad) {
         report.loadReport.isLoaded = false;
         report.loadReport.errorLog =
-            "SKIP: Release 宿主不加载 Debug DLL；Debug 库仅执行 PE 静态检查";
+            "SKIP: Release 宿主不加载 Debug CRT (/MDd) DLL；Debug 库仅执行 PE 静态检查";
         report.overallPass = report.peReport.overallPass;
     } else {
         DllLoader loader;
@@ -231,6 +232,7 @@ void applyRuntimeReports(FleetSessionReport& fleet, const SessionSnapshot& snaps
             total.memoryLeakRateMBPer10k = (std::max)(total.memoryLeakRateMBPer10k,
                                                        perf.memoryLeakRateMBPer10k);
             total.encounteredException = total.encounteredException || perf.encounteredException;
+            total.abortedDueToMemory = total.abortedDueToMemory || perf.abortedDueToMemory;
             if (perf.realtimeVerdict == "FAIL"
                 || (perf.realtimeVerdict == "WARNING" && total.realtimeVerdict == "PASS"))
                 total.realtimeVerdict = perf.realtimeVerdict;
@@ -604,6 +606,7 @@ void buildPayload(const FleetSessionReport& fleet, QmlPrecheckResult& output) {
             value.insert(QStringLiteral("perfJitterMs"), dll.perfReport.jitterMs);
             value.insert(QStringLiteral("memoryDeltaMB"), dll.perfReport.memoryDeltaMB);
             value.insert(QStringLiteral("memoryLeakRate"), dll.perfReport.memoryLeakRateMBPer10k);
+            value.insert(QStringLiteral("abortedDueToMemory"), dll.perfReport.abortedDueToMemory);
             value.insert(QStringLiteral("initialMemoryMB"), dll.perfReport.initialMemoryMB);
             value.insert(QStringLiteral("finalMemoryMB"), dll.perfReport.finalMemoryMB);
             QVariantList perfSamples;
@@ -785,6 +788,7 @@ QmlPrecheckResult QmlPrecheckRunner::Run(const SessionSnapshot& snapshot,
 
     fleet.overallPass = passedModels == static_cast<int>(snapshot.models.size());
     if (fleet.perfReport.realtimeVerdict == "FAIL"
+        || fleet.perfReport.abortedDueToMemory
         || fleet.multiModelReport.verdict == "FAIL"
         || fleet.multiThreadReport.verdict == "FAIL"
         || (fleet.trajectoryModelsTested > 0

@@ -4,7 +4,6 @@
 #include <QDateTime>
 #include <QString>
 #include <QStringList>
-#include <QByteArray>
 #include <vector>
 
 #include "UserCodeHarness.h"
@@ -38,7 +37,6 @@ struct SessionSnapshot {
     double perfHz = 50.0;
     int perfMemCapMB = 256; // Working Set growth abort cap; 0 = unlimited
     int threadCount = 4;
-    QByteArray windowGeometry;
     std::vector<SessionModelSnapshot> models;
 };
 

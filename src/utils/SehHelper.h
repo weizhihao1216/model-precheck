@@ -6,6 +6,7 @@
 #endif
 #include <windows.h>
 #include <string>
+#include <vector>
 
 // Weapon model data structures
 #pragma pack(push, 8)
@@ -51,6 +52,7 @@ typedef void (*FnModelDestroyEx)(ModelHandle handle);
 // SEH Helper functions to isolate hardware exceptions (Access Violation, Divide-by-Zero, Stack Overflow)
 std::string SehCodeToString(DWORD code);
 std::wstring Utf8ToWidePath(const std::string& utf8);
+std::string NormalizeWinPath(const std::string& utf8);
 
 typedef void (*FnVoidNoArg)();
 typedef int (*FnIntNoArg)();
@@ -85,7 +87,8 @@ bool SafeCallDestroyEx(FnModelDestroyEx fn, ModelHandle handle, DWORD* outExcept
  * @return 模块句柄；失败返回 nullptr
  */
 HMODULE LoadPrivateModuleCopy(const std::string& sourcePath, const std::string& copyDir,
-                              std::string* outCopyPath = nullptr, std::string* error = nullptr);
+                              std::string* outCopyPath = nullptr, std::string* error = nullptr,
+                              const std::vector<std::string>& extraSearchDirs = {});
 
 /** 进程内是否加载过私有副本；为真时进程退出需直接终止，否则会卡在副本的 DETACH 上。 */
 bool HasLoadedPrivateModule();
